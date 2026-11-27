@@ -27,11 +27,26 @@ from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_ascend.distributed.lwd_data_plane.lwd_types import ConnectionId
 from vllm_ascend.worker.lwd_base_model.lwd_base_model_runner import LwdBaseModelRunner
-from vllm_ascend.worker.lwd_cloud_model.lwd_mtp_proposer import LwdMTPProposer
+from vllm_ascend.worker.lwd_cloud_model.lwd_engram_inputs import (
+    LwdEngramBatchView,
+    LwdEngramDims,
+    LwdEngramInputs,
+    LwdStageToDevice,
+    lwd_check_image_placeholder_spans,
+    lwd_embed_lookup,
+)
+from vllm_ascend.worker.lwd_cloud_model.lwd_mtp_proposer import (
+    LwdMTPProposer,
+    LwdMultiKVCacheGroupMTPProposer,
+)
 from vllm_ascend.worker.lwd_cloud_model.lwd_token_rank import LwdTokenRankEncoder
 from vllm_ascend.worker.lwd_hash.lwd_hash_routing import (
     LwdHashRoutingState,
     hash_layer_count,
+)
+from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
+from vllm_ascend.worker.v1.spec_decode.multi_kv_cache_group_proposer import (
+    is_multi_kv_cache_group_mtp,
 )
 
 if TYPE_CHECKING:
@@ -99,10 +114,14 @@ class LwdDownSelection(NamedTuple):
 class LwdCloudModelRunner(LwdBaseModelRunner):
     """NPUModelRunner + LWD cloud-side runner logic."""
 
+    runner_kind = "v1"
+
     # Config-derived constants, computed once at first use; lwd_config and
     # the HF config are immutable at runtime. Class-level defaults keep
     # instances built via __new__ (tests) from tripping on missing attrs.
-    _lwd_hash_dims_cached: tuple[int, int] | None = None
+    _lwd_up_layout_cached: LwdUpPayloadLayout | None = None
+    # Default per-stream state for instances built via __new__ (tests).
+    _lwd_h2d_verified = False
 
     def __init__(
         self,
@@ -113,6 +132,8 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         super().__init__(vllm_config, device, worker)
         self._lwd_pending_down_payload = None
         self._lwd_request_connections: dict[str, ConnectionId] = {}
+        self._lwd_h2d_copy_stream = None
+        self._lwd_h2d_verified = False
         self._lwd_token_rank_encoder = LwdTokenRankEncoder()
         # Row-slot residue cleanup: flush reused rows as soon as a request
         # is admitted (2026-10-21 MTE root-cause closure)
@@ -123,20 +144,20 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         else:
             self._lwd_prompt_lens_gpu = None
         self.lwd_hash_state = None
+        self.lwd_engram_inputs: LwdEngramInputs | None = None
+        # Image placeholder spans the edge announced, by request id; primed
+        # from the scheduler output and read when a prompt chunk lands.
+        self._lwd_image_spans: dict[str, list[int]] = {}
         # None marks "no real batch staged yet"; distinguishes dummy forwards.
         self._lwd_hash_step_tokens = None
         config = self.model_config.hf_config
         num_hash_layers = hash_layer_count(config)
         if num_hash_layers and vllm_config.lwd_config is not None:
-            # UP currently broadcasts one edge's batch to one cloud TP group.
-            # CP/DP need additional request-to-rank layouts before supporting V4.
+            # UP broadcasts each edge batch within its destination cloud DP's TP group.
+            # CP needs additional request-to-rank layouts before supporting V4.
             parallel = vllm_config.parallel_config
-            if (
-                parallel.data_parallel_size != 1
-                or parallel.prefill_context_parallel_size != 1
-                or parallel.decode_context_parallel_size != 1
-            ):
-                raise ValueError("LWD V4 Hash routing currently requires DP=PCP=DCP=1 (TP/EP are supported)")
+            if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+                raise ValueError("LWD V4 Hash routing currently requires PCP=DCP=1 (DP/TP/EP are supported)")
             self.lwd_hash_state = LwdHashRoutingState(
                 num_hash_layers,
                 config.num_experts_per_tok,
@@ -155,6 +176,27 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             self._lwd_hash_token_ids = torch.zeros(self.max_num_tokens, dtype=torch.int64, device=device)
             # Retain the zero placeholder so graph replay uses the captured storage.
             self._lwd_hash_placeholder_ids = torch.zeros_like(self.input_ids.gpu)
+
+    def load_model(self) -> None:
+        """Load the model, then the Engram inputs built from its own config."""
+        super().load_model()
+        engram_dims = LwdEngramDims.from_model_config(self.model_config)
+        if engram_dims is None:
+            return
+        self.lwd_engram_inputs = LwdEngramInputs(
+            engram_dims,
+            self.device,
+            lwd_embed_lookup(self.get_model()),
+            self.max_num_tokens,
+            self.max_num_reqs,
+            self.num_spec_tokens,
+        )
+        lwd_logger.info(
+            "[LWD] cloud Engram inputs: %d layers x %d hash columns, lookback %d",
+            engram_dims.num_layers,
+            engram_dims.num_hash_cols,
+            engram_dims.lookback_depth,
+        )
 
     def _lwd_reset_reused_row(
         self,
@@ -234,7 +276,10 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             and self.speculative_config.method == "mtp"
             and not self.speculative_config.use_step3p5_mtp()
         ):
-            return LwdMTPProposer(self.vllm_config, self.device, self)
+            proposer_cls = (
+                LwdMultiKVCacheGroupMTPProposer if is_multi_kv_cache_group_mtp(self.vllm_config) else LwdMTPProposer
+            )
+            return proposer_cls(self.vllm_config, self.device, self)
         return super()._get_drafter()
 
     # ------------------------------------------------------------------ #
@@ -249,6 +294,10 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
     ) -> tuple[torch.Tensor, SpecDecodeMetadata | None, int]:
         """Prime full-prompt M-RoPE and harvest arrivals before native preparation."""
         for new_req in scheduler_output.scheduled_new_reqs:
+            spans = list(new_req.lwd_image_placeholder_spans)
+            lwd_check_image_placeholder_spans(new_req.req_id, spans, self.lwd_engram_inputs is not None)
+            if spans:
+                self._lwd_image_spans[new_req.req_id] = spans
             payload = new_req.lwd_mrope_positions or b""
             if not payload:
                 continue
@@ -276,7 +325,54 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             )
         if self.lwd_hash_state is not None:
             self._lwd_prepare_hash_batch(num_scheduled_tokens)
+        if self.lwd_engram_inputs is not None:
+            self.lwd_engram_inputs.plan_step(
+                self._lwd_engram_batch_view(self.input_batch.num_reqs),
+                num_scheduled_tokens,
+                self._lwd_engram_staging("engram_row_codes", torch.int32, self.lwd_engram_inputs.row_codes_capacity),
+            )
         return out
+
+    def _lwd_engram_batch_view(self, num_reqs: int) -> LwdEngramBatchView:
+        return LwdEngramBatchView(
+            req_ids=self.input_batch.req_ids[:num_reqs],
+            num_computed_tokens=self.input_batch.num_computed_tokens_cpu[:num_reqs],
+            num_prompt_tokens=self.input_batch.num_prompt_tokens[:num_reqs],
+        )
+
+    def _lwd_engram_staging(self, name: str, dtype: torch.dtype, capacity: int) -> LwdStageToDevice:
+        """Stage-to-device of a named ring sized once to the step's maximum."""
+        return self._lwd_staging(name, dtype=dtype, min_capacity=capacity).stage_to_device
+
+    def _prepare_lookback_token_ids(self, num_reqs: int) -> torch.Tensor:
+        """Lookback window with the prompt tail taken from the edge.
+
+        The cloud token table holds placeholders at prompt positions, so tail
+        cells carry representative raw ids of the edge's compressed ids; see
+        ``LwdEngramInputs.build_window``.
+        """
+        engram = self.lwd_engram_inputs
+        if engram is None:
+            return super()._prepare_lookback_token_ids(num_reqs)
+        assert self.lookback_token_ids is not None
+        if num_reqs == 0:
+            # Synthetic forwards: no request rows, so no window cell is read.
+            self.lookback_token_ids.gpu.fill_(-1)
+            return self.lookback_token_ids.gpu
+        return engram.build_window(
+            self.lookback_token_ids.gpu,
+            self._lwd_engram_batch_view(num_reqs),
+            self.positions,
+            self.query_start_loc.gpu,
+            self._lwd_engram_staging("engram_window", torch.int64, engram.window_capacity),
+        )
+
+    def _get_engram_device_inputs(self) -> dict[str, torch.Tensor]:
+        """Native Engram metadata plus this step's edge-provided prompt-row hashes."""
+        inputs = super()._get_engram_device_inputs()
+        if inputs and self.lwd_engram_inputs is not None:
+            inputs.update(self.lwd_engram_inputs.device_inputs())
+        return inputs
 
     def _lwd_prepare_hash_batch(self, num_scheduled_tokens: np.ndarray) -> None:
         """Skip remote expert staging for decode, preserving graph buffers."""
@@ -390,7 +486,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
     # ------------------------------------------------------------------ #
 
     def _lwd_rewind_preempted_requests(self, scheduler_output: SchedulerOutput) -> None:
-        """Align host read pointers with scheduler rollbacks and prefix hits."""
+        """Align host read pointers with rollbacks, prefix hits, and bounded replay."""
         worker = self.worker
         if worker is None or not worker._lwd_is_early_recv_endpoint:
             return
@@ -398,7 +494,9 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         if stager is None:
             return
         cached = scheduler_output.scheduled_cached_reqs
-        for req_id, new_computed in zip(cached.req_ids, cached.num_computed_tokens):
+        requests = [(req.req_id, req.num_computed_tokens) for req in scheduler_output.scheduled_new_reqs]
+        requests.extend(zip(cached.req_ids, cached.num_computed_tokens))
+        for req_id, new_computed in requests:
             # Each connection is staged only on its real endpoint rank. Other
             # TP ranks must not rewind a nonexistent local host descriptor.
             if stager.take_req(req_id) is None:
@@ -406,6 +504,11 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             consumed = stager.consumed_rows(req_id)
             if consumed > new_computed:
                 stager.rewind_consumed(req_id, new_computed)
+                if self.lwd_engram_inputs is not None and new_computed == 0:
+                    # The rewound request re-sends its first chunk, which
+                    # builds a fresh record; the stale one would be a
+                    # duplicate.
+                    self.lwd_engram_inputs.release(req_id)
                 lwd_logger.info(
                     "[LWD][cloud-runner] REWIND req=%s: host read pointer "
                     "%d -> %d (preemption recompute; payload retained)",
@@ -552,9 +655,11 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
     # Clear the real-batch marker before cloud-side dummy forwards, so the
     # previous step's routing is never reused.
     def _dummy_run(self, *args, **kwargs) -> None:
-        """Clear the real-batch Hash routing marker, then run the dummy forward."""
+        """Clear the real-batch Hash routing and Engram markers, then run the dummy forward."""
         # None marks "no real batch staged yet"; distinguishes dummy forwards.
         self._lwd_hash_step_tokens = None
+        if self.lwd_engram_inputs is not None:
+            self.lwd_engram_inputs.end_step()
         return super()._dummy_run(*args, **kwargs)
 
     def _model_forward(
@@ -592,26 +697,42 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                 # request-side placeholder: all zeros, never read (the
                 # router swaps in row indices).
                 input_ids = self._lwd_hash_placeholder_ids[:num_tokens_padded]
-        return super()._model_forward(
-            num_tokens_padded,
-            input_ids,
-            positions,
-            intermediate_tensors,
-            inputs_embeds,
-            **model_kwargs,
-        )
-
-    def _lwd_hash_dims(self) -> tuple[int, int]:
-        """(num_hash_layers, experts_per_tok), cached at first use."""
-        dims = self._lwd_hash_dims_cached
-        if dims is None:
-            config = self.model_config.hf_config
-            dims = (
-                hash_layer_count(config),
-                getattr(config, "num_experts_per_tok", 0),
+        engram = self.lwd_engram_inputs
+        if engram is None:
+            return super()._model_forward(
+                num_tokens_padded,
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                **model_kwargs,
             )
-            self._lwd_hash_dims_cached = dims
-        return dims
+        # MoE bias_vl and the Engram dead mask read ids on every row, so the
+        # cloud's placeholder prompt ids are replaced by public values.
+        input_ids = engram.model_input_ids(self.input_ids.gpu, num_tokens_padded)
+        try:
+            return super()._model_forward(
+                num_tokens_padded,
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                **model_kwargs,
+            )
+        finally:
+            engram.end_step()
+
+    def lwd_up_layout(self) -> LwdUpPayloadLayout:
+        """UP payload layout of this model, cached at first use.
+
+        The edge builds the same one from its own config, so a disagreement
+        shows up as a numel mismatch at unpack rather than as wrong rows.
+        """
+        layout = self._lwd_up_layout_cached
+        if layout is None:
+            layout = LwdUpPayloadLayout.from_hf_config(self.model_config.get_hidden_size(), self.model_config.hf_config)
+            self._lwd_up_layout_cached = layout
+        return layout
 
     def _lwd_release_consumed_prompt_embeds(self) -> None:
         """Release assembly buffers whose prompt was fully consumed.
@@ -634,6 +755,8 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                 request = self.requests.get(req_id)
                 if request is None or request.num_computed_tokens >= request.num_prompt_tokens:
                     self.lwd_hash_state.discard(req_id)
+        if self.lwd_engram_inputs is not None:
+            self.lwd_engram_inputs.release_consumed(self.requests)
         embeds_map = self.input_batch.req_prompt_embeds
         if not embeds_map:
             return
@@ -662,6 +785,9 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             self._lwd_request_connections.pop(req_id, None)
             if self.lwd_hash_state is not None:
                 self.lwd_hash_state.discard(req_id)
+            if self.lwd_engram_inputs is not None:
+                self.lwd_engram_inputs.release(req_id)
+            self._lwd_image_spans.pop(req_id, None)
             idx = req_id_to_index.get(req_id)
             if idx is not None:
                 embeds_map.pop(idx, None)
@@ -699,21 +825,21 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             request_connections[window.req_id] = connection
             grouped.setdefault(connection, []).append(window)
 
-        hidden_size = self.model_config.get_hidden_size()
-        num_hash_layers, top_k = self._lwd_hash_dims()
-        tail_per_row = 4 * num_hash_layers * top_k
+        # One description of the UP main frame: unlike the hash-only
+        # formula it also sizes the Engram segment a V4.1 prompt carries.
+        layout = self.lwd_up_layout()
         windows: list[LwdUpWindow] = []
         tp = get_tp_group()
         for connection in sorted(grouped):
             connection_plan = grouped[connection]
-            numel = sum(window.rows for window in connection_plan) * (hidden_size + tail_per_row)
+            numel = layout.numel(sum(window.rows for window in connection_plan))
             connection_endpoint = worker._lwd_up_src_ranks[connection] == dist.get_rank()
             if connection_endpoint:
                 stager = worker._lwd_stager
                 if stager is None:
                     raise RuntimeError("[Lwd][cloud-runner] endpoint rank without host stager")
                 dev, win_idx = self._lwd_window_device(numel, min_depth=len(grouped))
-                self._lwd_stage_window(stager, connection_plan, dev, win_idx, hidden_size, tail_per_row)
+                self._lwd_stage_window(stager, connection_plan, dev, win_idx, layout)
             else:
                 dev = torch.empty(numel, dtype=torch.bfloat16, device=self.device)
                 win_idx = None
@@ -769,39 +895,46 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         plan: list[LwdPromptWindow],
         dev: torch.Tensor,
         win_idx: int,
-        hidden_size: int,
-        tail_per_row: int,
+        layout: LwdUpPayloadLayout,
     ) -> None:
-        """Reassemble host embeddings and expert tails on the dedicated H2D stream."""
+        """Submit host embeddings and tail segments on the dedicated H2D stream."""
         started = time.monotonic()
-        embed_numel = sum(window.rows for window in plan) * hidden_size
+        hidden_size = layout.hidden_size
+        total_rows = sum(window.rows for window in plan)
         stream = self._lwd_h2d_stream()
         used_event = self._lwd_win_used_ev[win_idx]
         with torch.npu.stream(stream):
             if used_event is not None:
                 stream.wait_event(used_event)
             embed_offset = 0
-            tail_offset = embed_numel
+            # The device window is segment-major like the wire payload, so
+            # each segment is filled at its own running offset.
+            tail_offsets = list(layout.segment_offsets(total_rows))
             for window in plan:
                 self._lwd_stage_one_request(stager, window, dev, embed_offset, hidden_size)
                 embed_offset += window.rows * hidden_size
-                if tail_per_row:
+                if any(layout.tail_sizes_per_token):
                     req = stager.take_req(window.req_id)
                     assert req is not None
-                    tail_start, _ = req.tail_range_at(window.start, window.rows)
-                    numel = window.rows * tail_per_row
-                    # Same first-copy-loss risk, same helper (expert-ID bytes
-                    # may legitimately be zero: retry only, no fail-fast).
-                    self._lwd_h2d_copy_verified(
-                        dev[tail_offset : tail_offset + numel],
+                for index, per_row in enumerate(layout.tail_sizes_per_token):
+                    if not per_row:
+                        continue
+                    tail_start, _ = req.tail_range_at(index, window.start, window.rows)
+                    numel = window.rows * per_row
+                    dev[tail_offsets[index] : tail_offsets[index] + numel].copy_(
                         req.host[tail_start : tail_start + numel],
-                        window.req_id,
-                        strict=False,
+                        non_blocking=True,
                     )
-                    tail_offset += numel
+                    tail_offsets[index] += numel
             ready_event = torch.npu.Event()
             ready_event.record(stream)
         torch.npu.current_stream().wait_event(ready_event)
+        if not self._lwd_h2d_verified:
+            self._lwd_verify_staged_plan(stager, plan, dev, layout)
+            self._lwd_h2d_verified = True
+            lwd_logger.info(
+                "[LWD][cloud-runner] H2D first-window verification complete; subsequent windows skip readback"
+            )
         for window in plan:
             stager.consume(window.req_id, window.rows)
         lwd_logger.info(
@@ -811,8 +944,41 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             (time.monotonic() - started) * 1000,
         )
 
-    def _lwd_h2d_copy_verified(self, dst: torch.Tensor, src: torch.Tensor, rid: str, strict: bool = True) -> None:
-        """Pinned-to-device-window H2D copy (sync + read-back check + one retry).
+    def _lwd_verify_staged_plan(
+        self,
+        stager: LwdHostStager,
+        plan: list[LwdPromptWindow],
+        dev: torch.Tensor,
+        layout: LwdUpPayloadLayout,
+    ) -> None:
+        """Verify each slice in one staged window after ready_event, before consume."""
+        embed_offset = 0
+        tail_offsets = list(layout.segment_offsets(sum(window.rows for window in plan)))
+        for window in plan:
+            req = stager.take_req(window.req_id)
+            assert req is not None
+            host_start, numel, _ = stager.segment_for(window.req_id, window.rows)
+            self._lwd_h2d_verify_after_ready(
+                dev[embed_offset : embed_offset + numel],
+                req.host[host_start : host_start + numel],
+                window.req_id,
+            )
+            embed_offset += numel
+            for index, per_row in enumerate(layout.tail_sizes_per_token):
+                if not per_row:
+                    continue
+                tail_start, _ = req.tail_range_at(index, window.start, window.rows)
+                tail_numel = window.rows * per_row
+                self._lwd_h2d_verify_after_ready(
+                    dev[tail_offsets[index] : tail_offsets[index] + tail_numel],
+                    req.host[tail_start : tail_start + tail_numel],
+                    window.req_id,
+                    strict=False,
+                )
+                tail_offsets[index] += tail_numel
+
+    def _lwd_h2d_verify_after_ready(self, dst: torch.Tensor, src: torch.Tensor, rid: str, strict: bool = True) -> None:
+        """Verify an asynchronous copy after ready_event and retry once on mismatch.
 
         Root-cause fix for the 2E2C cold-start first window (2026-11, ported
         from cr_mi_to_23.0_azy_1029_memc b471c205b): right after a segmented
@@ -827,28 +993,25 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         self-heals afterwards, no error anywhere.
 
         The check compares the first 16 destination elements with the same
-        source elements, including matching NaNs. All-zero and zero-sum data
-        therefore pass. ``strict=False`` is for the expert-ID tail: retry a
-        mismatch once, but never fail; the retry is idempotent. The standing
-        cost is one blocking copy plus a bounded sample comparison on the H2D
-        stream.
+        source elements, including matching NaNs. A full-buffer absolute-sum
+        guard also catches a dropped copy that leaves dst all-zero while src
+        is non-zero, even when their head samples are both zero.
+        ``strict=False`` is for the expert-ID tail: retry once but never fail
+        because zero expert-ID bytes are legitimate. Verification runs for
+        the first window on each H2D stream.
 
-        Sync scope: the read-back only needs the *issuing* stream drained,
-        which the blocking ``copy_`` already guarantees, so a stream-level
-        synchronize suffices. Cross-stream visibility towards the compute
-        stream is owned by the ``ready_event`` bridge recorded after the
-        window is staged. A device-wide ``torch.npu.synchronize()`` would
-        additionally park the engine thread behind every unrelated
-        in-flight stream (previous window's forward tail, DOWN sends,
-        early-recv HCCL ops) at each staging point with no correctness
-        gain, and is deliberately avoided here.
+        The compute stream waits on ready_event before this readback. Only a
+        mismatching slice pays for a blocking retry on the compute stream; no
+        device-wide synchronize is needed.
         """
-        dst.copy_(src, non_blocking=False)
-        torch.npu.current_stream().synchronize()
         dst_sample = dst[:_LWD_H2D_VERIFY_ELEMENTS]
         src_sample = src[:_LWD_H2D_VERIFY_ELEMENTS]
 
         def samples_match() -> bool:
+            # If src is non-zero, a dropped copy that leaves dst all-zero is
+            # a failure even when both head-16 samples are zero.
+            if float(src.abs().sum()) != 0.0 and float(dst.abs().sum()) == 0.0:
+                return False
             try:
                 if torch.equal(dst_sample, src_sample):
                     return True
@@ -866,7 +1029,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         if samples_match():
             return
         lwd_logger.warning(
-            "[LWD][cloud-runner] H2D first-copy mismatch req=%s (sample differs after sync copy; retrying)",
+            "[LWD][cloud-runner] H2D first-copy mismatch req=%s after ready_event; retrying",
             rid,
         )
         dst.copy_(src, non_blocking=False)
@@ -883,6 +1046,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         if stream is None:
             stream = torch.npu.Stream()
             self._lwd_h2d_copy_stream = stream
+            self._lwd_h2d_verified = False
         return stream
 
     def _lwd_window_device(self, numel: int, min_depth: int = _LWD_WINDOW_MIN_DEPTH) -> tuple[torch.Tensor, int]:
@@ -897,9 +1061,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             for event in getattr(self, "_lwd_win_used_ev", ()):
                 if event is not None:
                     event.synchronize()
-            hidden_size = self.model_config.get_hidden_size()
-            num_hash_layers, top_k = self._lwd_hash_dims()
-            per_row = hidden_size + 4 * num_hash_layers * top_k
+            per_row = self.lwd_up_layout().bytes_per_token
             budget = self.vllm_config.scheduler_config.max_num_batched_tokens
             capacity = max(numel, per_row * budget)
             buffers = [torch.empty(capacity, dtype=torch.bfloat16, device=self.device) for _ in range(depth)]
@@ -933,11 +1095,9 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             raise RuntimeError(f"[Lwd][cloud-runner] invalid host window for {window.req_id}")
         req = stager.take_req(window.req_id)
         assert req is not None
-        # Cold-start first-window silent copy loss: verify + retry (see helper).
-        self._lwd_h2d_copy_verified(
-            dev[elem_offset : elem_offset + numel],
+        dev[elem_offset : elem_offset + numel].copy_(
             req.host[host_start : host_start + numel],
-            window.req_id,
+            non_blocking=True,
         )
 
     def _lwd_inject_remote_embeds(
@@ -950,35 +1110,48 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         """Inject the broadcast windows into native flattened embedding rows."""
         if dev is None:
             return
-        hidden_size = self.model_config.get_hidden_size()
-        num_hash_layers, top_k = self._lwd_hash_dims()
-        tail_per_row = 4 * num_hash_layers * top_k
-        embed_numel = sum(window.rows for window in plan) * hidden_size
-        embeds = dev[:embed_numel].view(-1, hidden_size)
+        layout = self.lwd_up_layout()
+        total_rows = sum(window.rows for window in plan)
+        # Same split as the wire payload: the broadcast window is one batch.
+        embeds, expert_ids, engram_hashes = layout.unpack(dev, total_rows)
         offsets: list[int] = []
         offset = 0
         for idx in range(len(self.input_batch.req_ids)):
             offsets.append(offset)
             if idx < len(num_scheduled_tokens):
                 offset += int(num_scheduled_tokens[idx])
+        engram = self.lwd_engram_inputs
         row = 0
         for window in plan:
+            prompt_len = int(self.input_batch.num_prompt_tokens[window.req_index])
             if self.lwd_hash_state is not None:
-                tail_start = embed_numel + row * tail_per_row
-                tail_end = embed_numel + (row + window.rows) * tail_per_row
-                expert_ids = self._lwd_decode_expert_ids(
-                    dev[tail_start:tail_end],
-                    window.rows,
-                    num_hash_layers,
-                    top_k,
-                )
+                if expert_ids is None:
+                    raise RuntimeError(f"[Lwd][cloud-runner] missing UP expert ids for {window.req_id}")
                 self.lwd_hash_state.add_chunk(
                     window.req_id,
-                    int(self.input_batch.num_prompt_tokens[window.req_index]),
+                    prompt_len,
                     window.start,
-                    expert_ids,
+                    expert_ids[row : row + window.rows],
                 )
             output = offsets[window.req_index]
+            if engram is not None:
+                if engram_hashes is None:
+                    raise RuntimeError(f"[Lwd][cloud-runner] missing UP Engram hashes for {window.req_id}")
+                # The first received chunk creates the record, even when a
+                # prefix hit makes its prompt offset nonzero.
+                spans = self._lwd_image_spans.get(window.req_id, [])
+                engram.add_prompt_chunk(
+                    window.req_id,
+                    window.start,
+                    prompt_len,
+                    spans,
+                    embeds[row : row + window.rows],
+                )
+                engram.write_prompt_hashes(
+                    window.req_index,
+                    output,
+                    engram_hashes[row : row + window.rows],
+                )
             self.inputs_embeds.gpu[output : output + window.rows].copy_(
                 embeds[row : row + window.rows],
                 non_blocking=True,

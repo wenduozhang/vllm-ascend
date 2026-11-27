@@ -30,7 +30,7 @@ vLLM Ascend Plugin
 - [2026/10] 正式创建了[v0.23.0多实例版本](https://github.com/vllm-data-comm/vllm-ascend/tree/release/v0.23.0_share-edge_T)，可以部署vLLM边云协同的多实例功能。
 - [2026/10] 正式创建了[v0.23.0基础版本](https://github.com/vllm-data-comm/vllm-ascend/tree/release/v0.23.0)，可以部署vLLM一边一云的边云协同基础功能。
 - [2026/09] 正式创建了[vllm-data-comm/vllm-ascend](https://github.com/vllm-data-comm/vllm-ascend)仓库，让vLLM边云协同可以无缝运行在Ascend NPU。
-- 
+-
 </details>
 
 ---
@@ -49,9 +49,9 @@ vLLM 昇腾插件 (`vllm-ascend`) 是一个由社区维护的让vLLM在Ascend NP
 - 硬件：Atlas 800I A2系列、Atlas 800I A3 I系列
 - 操作系统：Linux
 - 软件：
-    - Python == 3.12 
+    - Python == 3.12
     - CANN == 9.2.1 (Ascend HDK 版本详见 版本说明)
-    - PyTorch == 2.10.0, TorchNPU == 2.10.0.post7 
+    - PyTorch == 2.10.0, TorchNPU == 2.10.0.post7
     - vLLM (与vllm-ascend版本一致)
 
 ## 开始使用

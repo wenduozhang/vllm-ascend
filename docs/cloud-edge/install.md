@@ -1,12 +1,12 @@
 # 安装指南
 
 ## 1 环境要求
-- Atlas A2/A3 服务器 或 一体机 
+- Atlas A2/A3 服务器 或 一体机
 - 操作系统：openeuler
 - Python：>= 3.10, < 3.13
 - 配备昇腾 NPU 的硬件，通常为 Atlas 800 A2 系列。
 - docker软件
-- 
+-
 软件：
 
 | 软件       | 支持版本                   | 说明                                                          |
@@ -56,7 +56,7 @@ SP681网卡驱动安装参考：
 
 获取服务器NPU IP地址
 ```commandline
-for i in {0..7}; do hccn_tool -i $i -ip -g | grep ipaddr; done 
+for i in {0..7}; do hccn_tool -i $i -ip -g | grep ipaddr; done
 ```
 获取一体机roce网卡ip
 ```commandline
@@ -67,7 +67,7 @@ ip addr show
 
 从服务器ping
 ```commandline
-hccn_tool -i 0 -ping -g address x.x.x.x 
+hccn_tool -i 0 -ping -g address x.x.x.x
 ```
 从一体机ping
 ```commandline
@@ -138,4 +138,3 @@ docker run -itd --privileged \
 -v /root/.cache:/root/.cache \
 -it $IMAGE bash
 ```
-

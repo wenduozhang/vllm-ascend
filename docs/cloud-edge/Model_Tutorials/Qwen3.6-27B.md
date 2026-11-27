@@ -74,18 +74,18 @@ deployment:
   edges_num: 1              #标识使用一个边侧服务
   clouds_num: 1             #标识使用一个云侧服务
 feature_ctrl:
-  scramble:                 #标识加扰功能   
+  scramble:                 #标识加扰功能
     enable: false
     device_id: null
     custom_factor: null
-edges:                      #标识边侧配置 
+edges:                      #标识边侧配置
 - id: 0                     #标识索引为0的边侧服务
   dp:                       #每个dp下的配置
   - dp_idx: 0               #dp 0 的配置
-    addr: <边侧业务面IP>    
+    addr: <边侧业务面IP>
     ranks:
     - 0                     #hccl_world_size从0开始计数
-clouds:                     #标识云侧配置                 
+clouds:                     #标识云侧配置
 - id: 0
   dp:
   - dp_idx: 0
@@ -234,7 +234,7 @@ vllm serve model_path \
 | max-num-seqs              | 最大并发数                                                                              |
 | --speculative-config      | 该配置为官方推荐mtp配置，不建议修改                                                     |
 | cudagraph_capture_sizes   | 配置为<num_speculative_tokens+1>的整数倍即可，根据并发情况设置为合适值                  |
- 
+
 
 ## 5 功能验证
 服务启动后，可通过发送提示词调用模型。支持两个API接口：completions和chat.completions。使用您配置的`--served-model-name`。

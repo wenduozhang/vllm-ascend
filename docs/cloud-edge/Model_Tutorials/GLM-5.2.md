@@ -83,22 +83,22 @@ deployment:
   edges_num: 1              #标识使用一个边侧服务
   clouds_num: 1             #标识使用一个云侧服务
 feature_ctrl:
-  scramble:                 #标识加扰功能   
+  scramble:                 #标识加扰功能
     enable: false
     device_id: null
     custom_factor: null
-edges:                      #标识边侧配置 
+edges:                      #标识边侧配置
 - id: 0                     #标识索引为0的边侧服务
   dp:                       #每个dp下的配置
   - dp_idx: 0               #dp 0 的配置
-    addr: <边侧业务面IP>    
+    addr: <边侧业务面IP>
     ranks:
     - 0                     #hccl_world_size从0开始计数
   - dp_idx: 1               #dp 1 的配置
-    addr: <边侧业务面IP>    
+    addr: <边侧业务面IP>
     ranks:
     - 0                     #hccl_world_size从0开始计数，和dp0使用同一张npu卡
-clouds:                     #标识云侧配置                 
+clouds:                     #标识云侧配置
 - id: 0
   dp:
   - dp_idx: 0
@@ -108,8 +108,8 @@ clouds:                     #标识云侧配置
     - 2
     - 3
     - 4
-    - 5 
-    - 6 
+    - 5
+    - 6
     - 7
     - 8
     ctrl_port: <port1>       #标识该dp使用的端口号
@@ -121,7 +121,7 @@ clouds:                     #标识云侧配置
     - 11
     - 12
     - 13
-    - 14 
+    - 14
     - 15
     - 16
     ctrl_port: <port2>       #标识该dp使用的端口号

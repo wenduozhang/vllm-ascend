@@ -29,6 +29,14 @@ SPEC = importlib.util.spec_from_file_location("routing", ROOT / "worker/lwd_hash
 routing = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(routing)
 
+# The payload layout imports by package path; register the already-loaded
+# routing module under it so the plugin __init__ stays out of this file.
+sys.modules.setdefault("vllm_ascend.worker.lwd_hash.lwd_hash_routing", routing)
+_LAYOUT_SPEC = importlib.util.spec_from_file_location("lwd_up_payload", ROOT / "worker/lwd_hash/lwd_up_payload.py")
+up_payload = importlib.util.module_from_spec(_LAYOUT_SPEC)
+sys.modules["lwd_up_payload"] = up_payload
+_LAYOUT_SPEC.loader.exec_module(up_payload)
+
 
 def load_methods(path, names, base=object, extra_classes=(), **globals_):
     """Compile real methods with a stub base to isolate hardware dependencies."""
@@ -49,16 +57,71 @@ def load_methods(path, names, base=object, extra_classes=(), **globals_):
 RUNNER = "worker/lwd_cloud_model/lwd_cloud_model_runner.py"
 
 
+class TestHashLayerConfig(unittest.TestCase):
+    def test_new_config_without_legacy_attribute(self) -> None:
+        config = NS(
+            model_type="deepseek_v4", num_hidden_layers=4, mlp_layer_types=["hash_moe", "hash_moe", "moe", "moe"]
+        )
+        self.assertEqual(routing.hash_layer_count(config), 2)
+
+    def test_new_layout_takes_precedence(self) -> None:
+        config = NS(model_type="deepseek_v4", num_hidden_layers=2, mlp_layer_types=["moe", "moe"], num_hash_layers=2)
+        self.assertEqual(routing.hash_layer_count(config), 0)
+
+    def test_legacy_and_non_v4(self) -> None:
+        config = NS(model_type="deepseek_v4", num_hidden_layers=4, num_hash_layers=2)
+        self.assertEqual(routing.hash_layer_count(config), 2)
+        self.assertEqual(routing.hash_layer_count(NS(model_type="qwen3_5")), 0)
+
+    def test_non_prefix_layout_is_rejected(self) -> None:
+        for kinds in (["moe", "hash_moe"], ["hash_moe", "moe", "hash_moe"]):
+            with self.subTest(kinds=kinds), self.assertRaisesRegex(ValueError, "contiguous prefix"):
+                routing.hash_layer_count(NS(model_type="deepseek_v4", num_hidden_layers=3, mlp_layer_types=kinds))
+
+    def test_missing_or_invalid_counts_are_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "requires"):
+            routing.hash_layer_count(NS(model_type="deepseek_v4", num_hidden_layers=4))
+        for count in (-1, 5, True, "2"):
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "Invalid"):
+                routing.hash_layer_count(NS(model_type="deepseek_v4", num_hidden_layers=4, num_hash_layers=count))
+
+
 class TestHashTransport(unittest.TestCase):
     def test_lossless_ids_above_bf16_integer_precision(self):
+        layout = up_payload.LwdUpPayloadLayout(hidden_size=4, num_hash_layers=1, hash_top_k=2)
         embeds = torch.arange(12).reshape(3, 4).to(torch.bfloat16)
         ids = torch.tensor([0, 257, 511, 1023, 4095, 65535]).reshape(3, 1, 2)
-        payload = routing.pack_hash_payload(embeds, ids)
-        actual_embeds, actual_ids = routing.unpack_hash_payload(payload, 3, 4, 1, 2)
+        payload = layout.pack(embeds, expert_ids=ids)
+        actual_embeds, actual_ids, engram = layout.unpack(payload, 3)
         self.assertTrue(torch.equal(actual_embeds, embeds))
         self.assertTrue(torch.equal(actual_ids, ids))
+        self.assertIsNone(engram)
         with self.assertRaises(ValueError):
-            routing.unpack_hash_payload(payload[:-1], 3, 4, 1, 2)
+            layout.unpack(payload[:-1], 3)
+
+    def test_engram_segment_rides_beside_the_expert_ids(self):
+        """Both tails present: each is carved by its own per-row size."""
+        layout = up_payload.LwdUpPayloadLayout(
+            hidden_size=4, num_hash_layers=1, hash_top_k=2, num_engram_layers=2, num_engram_cols=3
+        )
+        embeds = torch.arange(8).reshape(2, 4).to(torch.bfloat16)
+        ids = torch.tensor([[[1, 2]], [[3, 4]]], dtype=torch.int32)
+        hashes = torch.arange(12).reshape(2, 2, 3).to(torch.int32)
+        payload = layout.pack(embeds, expert_ids=ids, engram_hashes=hashes)
+        self.assertEqual(payload.numel(), layout.numel(2))
+        actual_embeds, actual_ids, actual_hashes = layout.unpack(payload, 2)
+        self.assertTrue(torch.equal(actual_embeds, embeds))
+        self.assertTrue(torch.equal(actual_ids, ids))
+        self.assertTrue(torch.equal(actual_hashes, hashes))
+
+    def test_a_segment_the_layout_does_not_have_is_rejected(self):
+        """Mismatched layouts must fail here, not address wrong rows later."""
+        layout = up_payload.LwdUpPayloadLayout(hidden_size=4)
+        embeds = torch.arange(8).reshape(2, 4).to(torch.bfloat16)
+        with self.assertRaises(ValueError):
+            layout.pack(embeds, expert_ids=torch.ones(2, 1, 2, dtype=torch.int32))
+        with self.assertRaises(ValueError):
+            up_payload.LwdUpPayloadLayout(hidden_size=4, num_hash_layers=1)
 
     def test_reordered_mixed_requests_and_chunk_offsets(self):
         state = routing.LwdHashRoutingState(1, 2, 1024)
@@ -146,7 +209,7 @@ def host_request(embeds, ids, consumed):
         recv_rows=prompt_rows,
         consumed=consumed,
         tail_off=tail_off,
-        tail_range_at=lambda base, rows: (
+        tail_range_at=lambda index, base, rows: (
             tail_off + base * tail_per_row,
             tail_off + (base + rows) * tail_per_row,
         ),
@@ -221,10 +284,11 @@ class TestCloudPreemption(unittest.TestCase):
         )
         self.runner = cls()
         self.runner.worker = NS(_lwd_is_early_recv_endpoint=True, _lwd_stager=self.stager)
+        self.runner.lwd_engram_inputs = None
 
-    def output(self, *req_computed):
+    def output(self, *req_computed, new_reqs=()):
         return NS(
-            scheduled_new_reqs=[],
+            scheduled_new_reqs=list(new_reqs),
             scheduled_cached_reqs=NS(
                 req_ids=[req_id for req_id, _ in req_computed],
                 num_computed_tokens=[computed for _, computed in req_computed],
@@ -240,6 +304,18 @@ class TestCloudPreemption(unittest.TestCase):
             2,
             1,
         )
+
+    def test_initial_bounded_replay_rewinds_before_base_update(self):
+        output = self.output(new_reqs=[NS(req_id="a", prompt_embeds=None, num_computed_tokens=1)])
+
+        self.assertEqual(self.runner._update_states(output), "base")
+        self.assertEqual(self.stager.events, [("rewind", "a", 1), ("base", 1)])
+
+    def test_initial_hit_without_replay_keeps_host_pointer(self):
+        output = self.output(new_reqs=[NS(req_id="a", prompt_embeds=None, num_computed_tokens=2)])
+
+        self.assertEqual(self.runner._update_states(output), "base")
+        self.assertEqual(self.stager.events, [("base", 2)])
 
     def test_self_hit_skips_forward_and_decode_does_not_skip(self):
         self.runner._update_states(self.output(("a", 3), ("decode", 9)))
@@ -262,16 +338,16 @@ class TestCloudPreemption(unittest.TestCase):
 
 
 class FakeCopyTensor:
-    def __init__(self, value, *, drop_first=False, always_mismatch=False):
+    def __init__(self, value, *, always_mismatch=False):
         self.value = value
-        self.drop_first = drop_first
         self.always_mismatch = always_mismatch
         self.copies = 0
+        self.non_blocking = []
 
     def copy_(self, src, non_blocking):
-        assert non_blocking is False
+        self.non_blocking.append(non_blocking)
         self.copies += 1
-        if self.always_mismatch or (self.drop_first and self.copies == 1):
+        if self.always_mismatch:
             return self
         self.value.copy_(src.value)
         return self
@@ -279,51 +355,48 @@ class FakeCopyTensor:
     def __getitem__(self, item):
         return self.value[item]
 
+    def __getattr__(self, name):
+        return getattr(self.value, name)
 
-class TestH2DCopyVerified(unittest.TestCase):
+
+class TestH2DVerifyAfterReady(unittest.TestCase):
     def setUp(self):
         self.logger = Mock()
         cls = load_methods(
             RUNNER,
-            {"_lwd_h2d_copy_verified"},
+            {"_lwd_h2d_verify_after_ready"},
             lwd_logger=self.logger,
         )
         self.runner = cls()
         self.stream = Mock()
 
-    def copy(self, src, dst, *, strict=True):
+    def verify(self, src, dst, *, strict=True):
         npu = NS(current_stream=lambda: self.stream)
         with patch.object(torch, "npu", npu, create=True):
-            self.runner._lwd_h2d_copy_verified(dst, src, "req", strict=strict)
+            self.runner._lwd_h2d_verify_after_ready(dst, src, "req", strict=strict)
 
-    def test_first_mismatch_retries_and_succeeds(self):
-        src = FakeCopyTensor(torch.arange(4, dtype=torch.float32))
-        dst = FakeCopyTensor(torch.zeros(4), drop_first=True)
+    def test_lost_async_copy_is_retried(self):
+        src = FakeCopyTensor(torch.tensor([1.0, 2.0, 3.0]))
+        dst = FakeCopyTensor(torch.zeros(3))
 
-        self.copy(src, dst)
+        self.verify(src, dst)
 
         self.assertTrue(torch.equal(dst.value, src.value))
-        self.assertEqual(dst.copies, 2)
-        self.assertEqual(self.stream.synchronize.call_count, 2)
+        self.assertEqual(dst.non_blocking, [False])
+        self.stream.synchronize.assert_called_once()
         self.logger.warning.assert_called_once()
 
-    def test_repeated_mismatch_honors_strict_mode(self):
-        src = FakeCopyTensor(torch.arange(4, dtype=torch.float32))
-        for strict in (True, False):
-            with self.subTest(strict=strict):
-                self.stream.reset_mock()
-                self.logger.reset_mock()
-                dst = FakeCopyTensor(torch.zeros(4), always_mismatch=True)
-                if strict:
-                    with self.assertRaisesRegex(RuntimeError, "H2D copy mismatch twice"):
-                        self.copy(src, dst, strict=True)
-                else:
-                    self.copy(src, dst, strict=False)
-                self.assertEqual(dst.copies, 2)
-                self.assertEqual(self.stream.synchronize.call_count, 2)
-                self.logger.warning.assert_called_once()
+    def test_head16_zero_but_full_window_loss_is_retried(self):
+        src = FakeCopyTensor(torch.cat([torch.zeros(16), torch.tensor([1.0])]))
+        dst = FakeCopyTensor(torch.zeros(17))
 
-    def test_zero_and_matching_nan_samples_pass_without_retry(self):
+        self.verify(src, dst)
+
+        self.assertTrue(torch.equal(dst.value, src.value))
+        self.assertEqual(dst.non_blocking, [False])
+        self.logger.warning.assert_called_once()
+
+    def test_completed_async_copy_passes_without_retry(self):
         samples = (
             torch.zeros(4),
             torch.tensor([1.0, -1.0, 2.0, -2.0]),
@@ -333,13 +406,28 @@ class TestH2DCopyVerified(unittest.TestCase):
             with self.subTest(sample=sample):
                 self.stream.reset_mock()
                 src = FakeCopyTensor(sample)
-                dst = FakeCopyTensor(torch.full_like(sample, 42))
+                dst = FakeCopyTensor(sample.clone())
 
-                self.copy(src, dst)
+                self.verify(src, dst)
 
-                torch.testing.assert_close(dst.value, src.value, equal_nan=True)
-                self.assertEqual(dst.copies, 1)
-                self.assertEqual(self.stream.synchronize.call_count, 1)
+                self.assertEqual(dst.copies, 0)
+                self.stream.synchronize.assert_not_called()
+
+    def test_retry_failure_honors_strict_mode(self):
+        src = FakeCopyTensor(torch.tensor([1.0, 2.0, 3.0]))
+        for strict in (True, False):
+            with self.subTest(strict=strict):
+                self.stream.reset_mock()
+                self.logger.reset_mock()
+                dst = FakeCopyTensor(torch.zeros(3), always_mismatch=True)
+                if strict:
+                    with self.assertRaisesRegex(RuntimeError, "H2D copy mismatch twice"):
+                        self.verify(src, dst, strict=True)
+                else:
+                    self.verify(src, dst, strict=False)
+                self.assertEqual(dst.non_blocking, [False])
+                self.stream.synchronize.assert_called_once()
+                self.logger.warning.assert_called_once()
 
     def test_mismatching_nan_honors_strict_mode(self):
         src = FakeCopyTensor(torch.tensor([torch.nan, 1.0]))
@@ -349,11 +437,62 @@ class TestH2DCopyVerified(unittest.TestCase):
                 dst = FakeCopyTensor(torch.zeros(2), always_mismatch=True)
                 if strict:
                     with self.assertRaisesRegex(RuntimeError, "H2D copy mismatch twice"):
-                        self.copy(src, dst, strict=True)
+                        self.verify(src, dst, strict=True)
                 else:
-                    self.copy(src, dst, strict=False)
-                self.assertEqual(dst.copies, 2)
-                self.assertEqual(self.stream.synchronize.call_count, 2)
+                    self.verify(src, dst, strict=False)
+                self.assertEqual(dst.non_blocking, [False])
+                self.stream.synchronize.assert_called_once()
+
+
+class TestH2DStagedVerification(unittest.TestCase):
+    def setUp(self):
+        self.logger = Mock()
+        cls = load_methods(
+            RUNNER,
+            {"_lwd_stage_window", "_lwd_h2d_stream"},
+            time=time,
+            lwd_logger=self.logger,
+        )
+        self.runner = cls()
+        self.runner._lwd_win_used_ev = [None]
+        self.runner._lwd_stage_one_request = Mock()
+        self.runner._lwd_verify_staged_plan = Mock()
+        self.stager = NS(consume=Mock())
+        self.plan = [NS(req_id="a", rows=1)]
+        self.dev = torch.zeros(2)
+
+    def stage(self):
+        layout = NS(
+            hidden_size=2,
+            segment_offsets=lambda total_rows: (0, 0),
+            tail_sizes_per_token=(),
+        )
+        stream = NS(wait_event=Mock())
+        compute_stream = NS(wait_event=Mock(), synchronize=Mock())
+        npu = NS(
+            Stream=lambda: stream,
+            stream=lambda stream: nullcontext(),
+            Event=lambda: NS(record=Mock()),
+            current_stream=lambda: compute_stream,
+        )
+        with patch.object(torch, "npu", npu, create=True):
+            self.runner._lwd_stage_window(self.stager, self.plan, self.dev, 0, layout)
+
+    def test_only_first_window_is_verified(self):
+        for _ in range(2):
+            self.stage()
+
+        self.assertEqual(self.runner._lwd_verify_staged_plan.call_count, 1)
+        self.assertEqual(self.runner._lwd_stage_one_request.call_count, 2)
+
+    def test_new_stream_restarts_verification(self):
+        self.stage()
+        self.runner._lwd_h2d_copy_stream = None
+
+        self.stage()
+
+        self.assertEqual(self.runner._lwd_verify_staged_plan.call_count, 2)
+        self.assertTrue(self.runner._lwd_h2d_verified)
 
 
 class TestMixedInjection(unittest.TestCase):
@@ -381,12 +520,13 @@ class TestMixedInjection(unittest.TestCase):
                 "_lwd_h2d_stream",
                 "_lwd_window_device",
                 "_lwd_stage_one_request",
-                "_lwd_h2d_copy_verified",
-                "_lwd_hash_dims",
+                "_lwd_verify_staged_plan",
+                "_lwd_h2d_verify_after_ready",
                 "_lwd_inject_remote_embeds",
                 "_lwd_decode_expert_ids",
                 "_lwd_prime_mrope_positions",
                 "_lwd_prepare_hash_batch",
+                "lwd_up_layout",
             },
             base=Base,
             extra_classes=("LwdPromptWindow", "LwdUpWindow"),
@@ -396,6 +536,7 @@ class TestMixedInjection(unittest.TestCase):
             SchedulerOutput=object,
             SpecDecodeMetadata=object,
             LwdHostStager=object,
+            LwdUpPayloadLayout=up_payload.LwdUpPayloadLayout,
             parse_edge_id=lambda req_id: ("edge", req_id),
             get_tp_group=lambda: self.runner._fake_tp_group,
             dist=NS(
@@ -410,7 +551,6 @@ class TestMixedInjection(unittest.TestCase):
 
         self.connection = FakeConnection("edge")
         self.runner._fake_tp_group = NS(world_size=1)
-        self.runner._lwd_hash_dims_cached = None
         self.a_embeds = torch.arange(8).reshape(4, 2).to(torch.bfloat16)
         self.b_embeds = (torch.arange(4) + 20).reshape(2, 2).to(torch.bfloat16)
         self.a_ids = torch.tensor(
@@ -440,10 +580,18 @@ class TestMixedInjection(unittest.TestCase):
         )
         self.runner.device = torch.device("cpu")
         self.runner.vllm_config = NS(scheduler_config=NS(max_num_batched_tokens=8))
-        self.runner.model_config = NS(
-            get_hidden_size=lambda: 2,
-            hf_config=NS(model_type="deepseek_v4", num_hash_layers=1, num_experts_per_tok=2),
+        # `get_hf_text_config` asks the config for its text sub-config; a pure
+        # text model answers with itself.
+        hf_config = NS(
+            model_type="deepseek_v4",
+            num_hidden_layers=2,
+            num_hash_layers=1,
+            num_experts_per_tok=2,
         )
+        hf_config.get_text_config = lambda: hf_config
+        self.runner.model_config = NS(get_hidden_size=lambda: 2, hf_config=hf_config)
+        # Class attribute on the real runner; load_methods keeps only methods.
+        self.runner._lwd_up_layout_cached = None
         self.runner.input_batch = NS(
             num_reqs=3,
             req_ids=["a", "decode", "b"],
@@ -454,6 +602,8 @@ class TestMixedInjection(unittest.TestCase):
         )
         self.runner.inputs_embeds = NS(gpu=torch.full((6, 2), -42.0))
         self.runner.lwd_hash_state = routing.LwdHashRoutingState(1, 2, 65536)
+        # The real runner's __init__ leaves Engram inputs unset until load_model.
+        self.runner.lwd_engram_inputs = None
         self.runner._lwd_hash_experts = torch.zeros(6, 1, 2, dtype=torch.int32)
         self.runner._lwd_hash_prompt_mask = torch.zeros(6, dtype=torch.bool)
         self.runner.requests = {
@@ -507,6 +657,21 @@ class TestMixedInjection(unittest.TestCase):
         self.assertEqual(mask.tolist(), [True, True, False, False, True, True])
         self.assertEqual(self.stager.consumed_rows("a"), 4)
         self.assertEqual(self.stager.consumed_rows("b"), 2)
+
+    def test_h2d_copies_are_submitted_without_blocking(self):
+        original_copy = torch.Tensor.copy_
+        copies = []
+
+        def recording_copy(tensor, src, non_blocking=False):
+            if tensor.ndim == 1 and src.ndim == 1 and tensor.dtype == torch.bfloat16 and src.dtype == torch.bfloat16:
+                copies.append(non_blocking)
+            return original_copy(tensor, src, non_blocking=non_blocking)
+
+        with patch.object(torch.Tensor, "copy_", new=recording_copy):
+            self.inject()
+
+        self.assertEqual(len(copies), 4)
+        self.assertTrue(all(copies))
 
     def test_preemption_rereads_embeddings_and_dsv4_tail(self):
         self.runner.input_batch.num_computed_tokens_cpu = [0, 9, 0]

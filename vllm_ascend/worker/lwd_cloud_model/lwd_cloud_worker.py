@@ -45,7 +45,7 @@ from vllm_ascend.worker.lwd_cloud_model.lwd_host_stage import (
     LwdHostStager,
     LwdHostStageSlotBusy,
 )
-from vllm_ascend.worker.lwd_hash.lwd_hash_routing import hash_layer_count, hash_payload_numel
+from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
 
 if TYPE_CHECKING:
     from typing import Any
@@ -73,13 +73,18 @@ class LwdCloudWorker(LwdWorkerBase):
     process; the data-plane wiring below runs unconditionally."""
 
     def init_device(self) -> None:
+        self.model_config.enable_prompt_embeds = True
         super().init_device()
         self._lwd_down_next_seqno: dict[ConnectionId, int] = {}
         self._init_lwd_early_recv_state()
         if self.use_v2_model_runner:
-            raise RuntimeError("LWD data plane requires the V1 model runner; use_v2_model_runner is not supported")
-        self.model_config.enable_prompt_embeds = True
-        self.model_runner = LwdCloudModelRunner(self.vllm_config, self.device, worker=self)
+            from vllm_ascend.worker.lwd_cloud_model.v2.model_runner import (
+                LwdAscendCloudModelRunnerV2,
+            )
+
+            self.model_runner = LwdAscendCloudModelRunnerV2(self.vllm_config, self.device, worker=self)
+        else:
+            self.model_runner = LwdCloudModelRunner(self.vllm_config, self.device, worker=self)
         self._init_lwd_data_plane()
         import torch.distributed as dist
 
@@ -92,8 +97,18 @@ class LwdCloudWorker(LwdWorkerBase):
             if connection.connection_id.dp_idx == self._lwd_dp_idx
         )
         if not self._lwd_connections:
-            self._lwd_connections = (ConnectionId(0, lwd_config.instance.id, self._lwd_dp_idx),)
+            raise RuntimeError(
+                f"[Lwd][cloud-worker] no topology connection for cloud={lwd_config.instance.id} dp={self._lwd_dp_idx}"
+            )
         global_rank = dist.get_rank()
+        # One description of the UP main frame, shared with the edge: the
+        # worker sizes and stages what the runner unpacks. Supersedes the
+        # hash-only payload formula: this layout also carries the Engram
+        # segment, which a V4.1 prompt needs.
+        self._lwd_up_layout: LwdUpPayloadLayout = LwdUpPayloadLayout.from_hf_config(
+            self.model_config.get_hidden_size(), self.model_config.hf_config
+        )
+        self._lwd_up_tail_sizes = self._lwd_up_layout.tail_sizes_per_token
         if lwd_config.topology.is_host_comm:
             # Host links terminate at TP rank 0 of this instance world.
             tp0_rank = global_rank - get_tensor_model_parallel_rank()
@@ -114,9 +129,7 @@ class LwdCloudWorker(LwdWorkerBase):
             connection for connection in self._lwd_connections if self._lwd_up_src_ranks[connection] == global_rank
         )
         self._lwd_is_early_recv_endpoint = bool(self._lwd_early_recv_connections)
-        self._lwd_up_hidden_size = self.model_config.get_hidden_size()
-        self._lwd_up_num_hash_layers = hash_layer_count(self.model_config.hf_config)
-        self._lwd_up_num_experts_per_tok = getattr(self.model_config.hf_config, "num_experts_per_tok", 0)
+        self._lwd_up_hidden_size = self._lwd_up_layout.hidden_size
         if self._lwd_is_early_recv_endpoint:
             self._lwd_init_lwd_host_stager()
             self._start_lwd_early_recv_thread()
@@ -128,17 +141,13 @@ class LwdCloudWorker(LwdWorkerBase):
             self._lwd_is_early_recv_endpoint,
             self._lwd_up_hidden_size,
         )
-        self._register_lwd_prompt_embeds_provider()
+        if not self.use_v2_model_runner:
+            self._register_lwd_prompt_embeds_provider()
 
     def _lwd_init_lwd_host_stager(self) -> None:
         """Create endpoint host staging with fixed limits."""
         self._early_recv_max_inflight = _LWD_EARLY_RECV_MAX_INFLIGHT
-        max_numel = hash_payload_numel(
-            self.vllm_config.scheduler_config.max_num_batched_tokens,
-            self._lwd_up_hidden_size,
-            self._lwd_up_num_hash_layers,
-            self._lwd_up_num_experts_per_tok,
-        )
+        max_numel = self._lwd_up_layout.numel(self.vllm_config.scheduler_config.max_num_batched_tokens)
         self._lwd_stager = LwdHostStager(device=str(self.device), slots=_LWD_HOST_STAGE_SLOTS, max_numel=max_numel)
 
     def load_model(self) -> None:
@@ -178,14 +187,6 @@ class LwdCloudWorker(LwdWorkerBase):
     # ------------------------------------------------------------------ #
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
-        # [Lwd][perf] Worker start time (subtract the engine's rpc-enqueue
-        # ts = dispatch-to-start latency; spread across ranks = collective
-        # alignment cost)
-        lwd_logger.info(
-            "[Lwd][perf] worker-exec-start rank=%d ts=%.3f",
-            self.rank,
-            time.monotonic(),
-        )
         self._lwd_up_post_recvs(scheduler_output)
 
         # finished_req_ids releases runner and host-stage request state.
@@ -193,16 +194,7 @@ class LwdCloudWorker(LwdWorkerBase):
             self._lwd_cloud_flush_finished(scheduler_output.finished_req_ids)
 
         lwd_get_data_plane().poll_completions()  # lazy keepalive reap
-        _t0 = time.monotonic()
-        output = super().execute_model(scheduler_output)
-        # [Lwd][perf] Per-step exec_model timing on the cloud: total = the
-        # whole forward pass (sample/collect are itemized separately in
-        # sample_tokens)
-        lwd_logger.info(
-            "[Lwd][perf] cloud-exec total=%.2fms",
-            (time.monotonic() - _t0) * 1000,
-        )
-        return output
+        return super().execute_model(scheduler_output)
 
     def _lwd_up_post_recvs(self, scheduler_output: SchedulerOutput) -> None:
         """Apply abort notices carried by normal or abort-only scheduler batches."""
@@ -230,6 +222,10 @@ class LwdCloudWorker(LwdWorkerBase):
         self._early_recv_pending: dict[tuple[ConnectionId, LwdChannelType, int], dict[str, Any]] = {}
         self._early_recv_reserved: set[tuple[ConnectionId, LwdChannelType, int]] = set()
         self._early_recv_last_delivered: dict[ConnectionId, int] = {}
+        # Done reports whose enqueue is deferred because the done MQ is
+        # temporarily full. Each entry is ``(connection, seqno, payload)``;
+        # flushed FIFO across connections on every report pass, never dropped.
+        self._early_recv_report_pending: list[tuple[ConnectionId, int, Any]] = []
         self._early_recv_failed_connections: set[ConnectionId] = set()
         self._early_recv_current_key: tuple[ConnectionId, LwdChannelType, int] | None = None
         self._early_recv_rr = 0
@@ -253,12 +249,7 @@ class LwdCloudWorker(LwdWorkerBase):
             dp_idx=fields.connection.dp_idx,
             edge_id=fields.connection.edge_id,
             cloud_id=fields.connection.cloud_id,
-            num_elements=hash_payload_numel(
-                fields.num_tokens,
-                self._lwd_up_hidden_size,
-                self._lwd_up_num_hash_layers,
-                self._lwd_up_num_experts_per_tok,
-            ),
+            num_elements=self._lwd_up_layout.numel(fields.num_tokens),
             seqno=fields.seqno,
             aux_num_elements=fields.aux_rows * 3,
             recv_buffer=recv_buffer,
@@ -349,6 +340,11 @@ class LwdCloudWorker(LwdWorkerBase):
                 connection = key[0]
                 self._lwd_fail_early_recv_connection(connection, self._early_recv_error_seqno(connection), exc)
             if hint_mqs and all(connection in self._early_recv_failed_connections for connection in hint_mqs):
+                # Best-effort delivery of anything a fail path just queued
+                # during the tail flush (error reports included) before the
+                # comm thread exits for good; a full MQ simply leaves those
+                # reports undelivered.
+                self._lwd_flush_pending_reports()
                 return
             # The ring's read side sched_yield-spins within the
             # just-read window (busy_loop_s=1s), so a 0.5ms timeout alone
@@ -379,6 +375,9 @@ class LwdCloudWorker(LwdWorkerBase):
             for key in list(self._early_recv_pending):
                 if key[0] == connection:
                     self._early_recv_pending.pop(key, None)
+            self._early_recv_report_pending = [
+                item for item in self._early_recv_report_pending if item[0] != connection
+            ]
             futures = [future for key, future in self._early_recv_futures.items() if key[0] == connection]
             for key in list(self._early_recv_futures):
                 if key[0] == connection:
@@ -401,16 +400,14 @@ class LwdCloudWorker(LwdWorkerBase):
         except Exception:
             lwd_logger.exception("[Lwd][pre-recv] failed to clean data plane connection=%s", connection)
         lwd_logger.exception("[Lwd][pre-recv] connection failed connection=%s seqno=%d", connection, seqno)
-        done_mq = self._irecv_done_mqs.get(connection)
-        if done_mq is not None:
-            try:
-                done_mq.enqueue((connection, "error", seqno, repr(exc)))
-            except Exception:
-                lwd_logger.exception(
-                    "[Lwd][pre-recv] failed to report comm error connection=%s seqno=%d",
-                    connection,
-                    seqno,
-                )
+        # The error report rides the same pending/flush path as regular
+        # reports: the nearest flush (the harvest path's tail flush, the
+        # loop's next head flush from the hint path, or the exit flush
+        # before the all-failed return) delivers it with a timeout=0 probe
+        # and retries while the MQ is full.
+        if self._irecv_done_mqs.get(connection) is not None:
+            with self._early_recv_lock:
+                self._early_recv_report_pending.append((connection, seqno, (connection, "error", seqno, repr(exc))))
 
     def start_early_irecv(
         self,
@@ -450,12 +447,7 @@ class LwdCloudWorker(LwdWorkerBase):
         """Plan host destinations, allocate a device slot, and submit one receive."""
         stager = self._lwd_stager
         assert stager is not None
-        numel = hash_payload_numel(
-            fields.num_tokens,
-            self._lwd_up_hidden_size,
-            self._lwd_up_num_hash_layers,
-            self._lwd_up_num_experts_per_tok,
-        )
+        numel = self._lwd_up_layout.numel(fields.num_tokens)
         stage_key = (fields.connection, fields.seqno)
         recv_buffer, _slot = stager.allocate(stage_key, numel)
         segments = stager.plan_recv_segments(
@@ -466,8 +458,7 @@ class LwdCloudWorker(LwdWorkerBase):
             num_tokens_per_req=fields.rows,
             prompt_lens=fields.prompt_lens,
             row_base=fields.prompt_offsets,
-            num_hash_layers=self._lwd_up_num_hash_layers,
-            num_experts_per_tok=self._lwd_up_num_experts_per_tok,
+            tail_sizes=self._lwd_up_tail_sizes,
             refills=fields.refills,
             prefix_nonces=fields.prefix_nonces,
         )
@@ -576,7 +567,15 @@ class LwdCloudWorker(LwdWorkerBase):
             )
 
     def _report_irecv_completions(self) -> None:
-        """Publish each connection's contiguous completion prefix independently."""
+        """Publish each connection's contiguous completion prefix independently.
+
+        Publishing a finished receive frees its slot immediately, while the
+        done-MQ write is deferred to ``_early_recv_report_pending`` whenever
+        the MQ is momentarily full. Every enqueue is a non-blocking
+        ``timeout=0`` probe, so the comm thread never re-parks on the GIL —
+        the exact condition that starved hint consumption and froze the
+        engine at its step head.
+        """
         stager = self._lwd_stager
         if stager is None:
             return
@@ -609,9 +608,13 @@ class LwdCloudWorker(LwdWorkerBase):
                 stager.release_if_drained(stage_key)
                 arrived = [(req_id, offset + rows) for req_id, rows, offset in published]
                 future.release_device_tensor()
-                for req_id, nonce in stager.take_refill_done(connection):
-                    done_mq.enqueue(("refill_done", req_id, nonce))
-                done_mq.enqueue((key, arrived))
+                # refill_done must precede the watermark so a concurrent
+                # drain opens the refill gate before the seqno completes.
+                reports = [
+                    (connection, seqno, ("refill_done", req_id, nonce))
+                    for req_id, nonce in stager.take_refill_done(connection)
+                ]
+                reports.append((connection, seqno, (key, arrived)))
             except Exception as exc:
                 self._lwd_fail_early_recv_connection(connection, seqno, exc)
                 blocked.add(connection)
@@ -621,20 +624,76 @@ class LwdCloudWorker(LwdWorkerBase):
             with self._early_recv_lock:
                 self._early_recv_futures.pop(key, None)
                 self._early_recv_last_delivered[connection] = seqno
-            self._early_recv_current_key = None
+                backlog = len(self._early_recv_report_pending)
+                self._early_recv_report_pending.extend(reports)
+            # Logged at generation, not delivery: the report may still be
+            # parked by a full done MQ; ``backlog`` (reports already waiting
+            # when this one was harvested) is the backlog signal.
             lwd_logger.info(
-                "[Lwd][pre-recv] REPORT connection=%s channel=%s seqno=%d arrivals=%s",
+                "[Lwd][pre-recv] REPORT connection=%s channel=%s seqno=%d arrivals=%s backlog=%d",
                 connection,
                 channel.value,
                 seqno,
                 arrived,
+                backlog,
             )
+        # One flush per pass covers the whole pending FIFO in order: last
+        # pass's leftovers, this pass's reports, and any error a fail path
+        # queued during the loop above.
+        self._lwd_flush_pending_reports()
         self._early_recv_pump()
+
+    def _lwd_flush_pending_reports(self) -> None:
+        """Forward pending done reports with non-blocking enqueue probes.
+
+        Each report is enqueued with ``timeout=0``: one availability check -
+        write on success, immediate TimeoutError when the MQ is full. Timed-out
+        reports are retained in FIFO order and retried on the next pass; the
+        comm loop itself is the retry driver, so no timers or extra state are
+        involved. A report is never dropped on a full MQ - losing a
+        ``refill_done`` gate or a seqno watermark would stall the connection.
+        Regular reports of a failed connection are dead letters (the error
+        report has taken over), but error reports keep being delivered.
+        """
+        if not self._early_recv_report_pending:
+            return
+        with self._early_recv_lock:
+            pending = self._early_recv_report_pending
+            self._early_recv_report_pending = []
+        remaining: list[tuple[ConnectionId, int, Any]] = []
+        stalled: set[ConnectionId] = set()
+        for connection, seqno, payload in pending:
+            is_error_report = isinstance(payload, tuple) and len(payload) == 4 and payload[1] == "error"
+            if connection in self._early_recv_failed_connections and not is_error_report:
+                continue
+            if connection in stalled:
+                remaining.append((connection, seqno, payload))
+                continue
+            done_mq = self._irecv_done_mqs.get(connection)
+            if done_mq is None:
+                remaining.append((connection, seqno, payload))
+                continue
+            try:
+                # timeout=0 is a pure availability probe: acquire_write
+                # checks the slot once and raises immediately when the MQ is
+                # full (the spinloop extension, if ever enabled, would break
+                # this one-check contract with its 0.1s floor).
+                done_mq.enqueue(payload, timeout=0)
+            except TimeoutError:
+                # One full MQ stalls the rest of this connection's reports
+                # (FIFO), but not other connections'. Re-queue and try again
+                # after the comm thread has consumed more hints.
+                stalled.add(connection)
+                remaining.append((connection, seqno, payload))
+            except Exception as exc:
+                self._lwd_fail_early_recv_connection(connection, seqno, exc)
+        with self._early_recv_lock:
+            self._early_recv_report_pending.extend(remaining)
 
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: GrammarOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput:
         _t0 = time.monotonic()
-        output = self.model_runner.sample_tokens(grammar_output)
+        output = super().sample_tokens(grammar_output)
         _t_sample = time.monotonic()
         # rank-replay DOWN: send the hidden packet (channel-async,
         # in-stream ordered). The executor output thread harvests each
@@ -691,7 +750,7 @@ class LwdCloudWorker(LwdWorkerBase):
                     hidden.shape[0],
                 )
             if is_driver and output is not None:
-                target = getattr(output, "_model_runner_output", output)
+                target = output.get_model_runner_output() if isinstance(output, AsyncModelRunnerOutput) else output
                 target.lwd_down_carriers = carriers
                 # The events belong to this output generation and must be
                 # consumed before the output crosses the process boundary.
@@ -747,7 +806,7 @@ class LwdCloudWorker(LwdWorkerBase):
         (not scheduled / not LWD) returns None and the proposer falls
         back to the token-id path.
         """
-        from vllm_ascend.spec_decode.llm_base_proposer import (
+        from vllm_ascend.worker.v1.spec_decode.llm_base_proposer import (
             AscendSpecDecodeBaseProposer,
         )
 

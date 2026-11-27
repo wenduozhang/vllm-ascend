@@ -1,49 +1,40 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-"""Lossless LWD expert-ID transport and request-position bookkeeping."""
+"""LWD Hash MoE expert-ID merging and request-position bookkeeping.
+
+The expert ids travel UP as a segment of `lwd_up_payload.LwdUpPayloadLayout`.
+"""
+
+from typing import TYPE_CHECKING
 
 import torch
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from transformers import PretrainedConfig
+
 
 def hash_layer_count(config: "PretrainedConfig") -> int:
-    """Return the Hash MoE layer count for DeepSeek V4; zero for other models."""
-    return config.num_hash_layers if getattr(config, "model_type", None) == "deepseek_v4" else 0
-
-
-def hash_payload_numel(num_tokens: int, hidden_size: int, num_layers: int, top_k: int) -> int:
-    """Compute the transport payload element count: embeddings plus expert IDs encoded as four bytes each."""
-    # Each int32 expert ID is encoded as four exactly representable BF16 bytes.
-    return num_tokens * (hidden_size + 4 * num_layers * top_k)
-
-
-def pack_hash_payload(embeds: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
-    """Pack embeddings and [tokens, hash_layers, top_k] expert IDs into a 1-D BF16 payload."""
-    if embeds.dtype != torch.bfloat16:
-        raise ValueError("LWD V4 expert transport requires bfloat16 embeddings")
-    if expert_ids.ndim != 3 or expert_ids.shape[0] != embeds.shape[0]:
-        raise ValueError("LWD expert IDs must have shape [tokens, hash_layers, top_k]")
-    # Numeric BF16 conversion of IDs would round values above 256 (e.g. Pro).
-    # Encode byte values, rather than interpreting integer bits as BF16 NaNs.
-    encoded = expert_ids.to(torch.int32).contiguous().view(torch.uint8).flatten().to(embeds.dtype)
-    return torch.cat((embeds.flatten(), encoded.to(embeds.device)))
-
-
-def unpack_hash_payload(
-    payload: torch.Tensor,
-    num_tokens: int,
-    hidden_size: int,
-    num_layers: int,
-    top_k: int,
-) -> "tuple[torch.Tensor, torch.Tensor]":
-    """Validate and unpack the payload; returns on-device embeddings and CPU int32 expert IDs."""
-    expected = hash_payload_numel(num_tokens, hidden_size, num_layers, top_k)
-    if payload.numel() != expected:
-        raise ValueError(f"LWD V4 payload size mismatch: got {payload.numel()}, expected {expected}")
-    flat = payload.flatten()
-    embed_end = num_tokens * hidden_size
-    embeds = flat[:embed_end].view(num_tokens, hidden_size)
-    # Request-position bookkeeping lives on CPU; decode the wire bytes there.
-    expert_ids = flat[embed_end:].cpu().to(torch.uint8).contiguous().view(torch.int32)
-    return embeds, expert_ids.view(num_tokens, num_layers, top_k)
+    """Resolve old/new V4 configs and validate the LWD prefix table layout."""
+    if getattr(config, "model_type", None) != "deepseek_v4":
+        return 0
+    layer_types = getattr(config, "mlp_layer_types", None)
+    if layer_types is not None:
+        hash_layers = [i for i, kind in enumerate(layer_types) if kind == "hash_moe"]
+        count = len(hash_layers)
+        # Transport slots and checkpoint tables are indexed by model layer ID.
+        if hash_layers != list(range(count)):
+            raise ValueError(
+                "LWD DeepSeek V4 requires Hash MoE layers to form a contiguous "
+                f"prefix starting at layer 0; got {hash_layers}"
+            )
+    else:
+        count = getattr(config, "num_hash_layers", None)
+        if count is None:
+            raise ValueError("DeepSeek V4 config requires mlp_layer_types or num_hash_layers")
+    if isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= config.num_hidden_layers:
+        raise ValueError(f"Invalid DeepSeek V4 Hash MoE layer count: {count}")
+    return count
 
 
 def merge_hash_expert_ids(
@@ -74,9 +65,7 @@ class LwdHashRoutingState:
         """Release a request's expert IDs and validity mask; a missing request is a no-op."""
         self.requests.pop(req_id, None)
 
-    def add_chunk(
-        self, req_id: str, prompt_len: int, start: int, expert_ids: torch.Tensor
-    ) -> None:
+    def add_chunk(self, req_id: str, prompt_len: int, start: int, expert_ids: torch.Tensor) -> None:
         """Validate a remote expert-ID chunk, write it into the request's absolute prompt position and mark it valid."""
         ids = expert_ids.to(device="cpu", dtype=torch.int32)
         if ids.ndim != 3 or tuple(ids.shape[1:]) != (self.num_layers, self.top_k):
@@ -103,7 +92,7 @@ class LwdHashRoutingState:
         computed: "Sequence[int]",
         prompt_lengths: "Sequence[int]",
     ) -> "tuple[torch.Tensor, torch.Tensor]":
-        """Assemble CPU expert IDs and the prompt mask by request order and computed positions; raise when prompt data is missing."""
+        """Assemble CPU expert IDs and prompt masks; reject missing prompt data."""
         if not len(req_ids) == len(counts) == len(computed) == len(prompt_lengths):
             raise ValueError("LWD Hash routing batch metadata lengths do not match")
         total = sum(int(n) for n in counts)

@@ -84,18 +84,18 @@ deployment:
   edges_num: 1              #标识使用一个边侧服务
   clouds_num: 1             #标识使用一个云侧服务
 feature_ctrl:
-  scramble:                 #标识加扰功能   
+  scramble:                 #标识加扰功能
     enable: false
     device_id: null
     custom_factor: null
-edges:                      #标识边侧配置 
+edges:                      #标识边侧配置
 - id: 0                     #标识索引为0的边侧服务
   dp:                       #每个dp下的配置
   - dp_idx: 0               #dp 0 的配置
-    addr: <边侧业务面IP>    
+    addr: <边侧业务面IP>
     ranks:
     - 0                     #hccl_world_size从0开始计数
-clouds:                     #标识云侧配置                 
+clouds:                     #标识云侧配置
 - id: 0
   dp:
   - dp_idx: 0
