@@ -57,9 +57,9 @@ from vllm_ascend.distributed.lwd_data_plane.lwd_types import LwdChannelType
 
 # Blocks per channel: absorbs the early frames and provides send backpressure.
 BLOCKS_PER_CHANNEL = 4
-# Early frames that arrived before their receive was pre-posted. The old
-# branch allowed 4096; leaving this at LwdUcxConfig's default caps the store
-# at BLOCKS_PER_CHANNEL and silently drops the oldest frame on overflow.
+# Early frames that arrived before their receive was pre-posted. Matches the
+# old branch's 4096 bound. On overflow the transport now fails the link fast
+# (ucx_channel._deliver) instead of silently dropping the oldest frame.
 _EARLY_MAX = 4096
 _HS_TIMEOUT_S = 600.0
 
