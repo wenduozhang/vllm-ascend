@@ -431,7 +431,7 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         # total = the whole edge tail
         lwd_logger.debug(
             "[Lwd][perf] unembed seqno=%s post_recv=%.2f wait_tensor=%.2f "
-            "lm_head=%.2f select=%.2f total=%.2fms reqs=%d",
+            "lm_head=%.2f select=%.2f total=%.2fms reqs=%d rows=%d",
             seqno,
             (_t_post - _t0) * 1000,
             (_t_tensor - _t_post) * 1000,
@@ -439,6 +439,7 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
             (_t_sel - _t_lm) * 1000,
             (_t_sel - _t0) * 1000,
             len(batch_meta.req_ids),
+            hidden_states.shape[0],
         )
         output = self._lwd_watermarked_output()
         output.req_ids = batch_meta.req_ids
