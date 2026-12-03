@@ -125,13 +125,6 @@ class LwdNpuUcxChannelIo:
             early_max=_EARLY_MAX,
             hs_timeout_s=_HS_TIMEOUT_S,
             token=config.token,
-            # The DOWN recv pre-posts pair with a frame already in flight
-            # (DOWN is sent before its c2e notify), so a dangling recv is a
-            # lost frame and the deadline applies. The UP recv pre-posts wait
-            # for the edge to produce the embedding, which is legitimately
-            # slow, so the deadline is disabled there (a false timeout would
-            # cascade into a connection abort and take the edge UP send down).
-            expect_timeout_s=0.0 if (config.op == "recv" and _is_up) else 5.0,
             # Send-only link: pool blocks are not attached to the
             # wildcard; they serve purely as D2H staging (cycled via
             # acquire_staging/release_staging).
