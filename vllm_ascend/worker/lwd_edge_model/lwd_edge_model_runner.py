@@ -165,7 +165,19 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         for connection, pending in self._lwd_up_send_inflight.items():
             while pending and pending[0][1].done():
                 seqno, future = pending[0]
-                future.result()
+                try:
+                    future.result()
+                except Exception as exc:  # noqa: BLE001
+                    # A failed UP send still advances the watermark: the seqno
+                    # stream is already past it, and leaving it pending would
+                    # HOLD the prefill gate forever. Fail-forward, log it.
+                    logger.error(
+                        "[LWD] edge UP send seqno=%d connection=%s failed: %r; "
+                        "advancing the watermark anyway",
+                        seqno,
+                        connection,
+                        exc,
+                    )
                 pending.popleft()
                 self._lwd_up_send_watermarks[connection] = seqno
 
