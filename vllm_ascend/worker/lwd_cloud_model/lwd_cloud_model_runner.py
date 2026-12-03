@@ -14,7 +14,7 @@ runner class at init_device when ``lwd_config`` is set.
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import numpy as np
 import torch
@@ -109,6 +109,15 @@ class LwdDownSelection(NamedTuple):
     ranks: list[torch.Tensor]
     counts_dev: torch.Tensor | None
     seg_lens_host: list[int] | None
+
+
+class LwdSpecDownIndices(NamedTuple):
+    """Host or device indices for one connection's spec DOWN selection."""
+
+    data: np.ndarray | torch.Tensor
+    n_rows: int
+    n_valid: int
+    vlen: np.ndarray
 
 
 class LwdCloudModelRunner(LwdBaseModelRunner):
@@ -902,10 +911,8 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         hidden_size = layout.hidden_size
         total_rows = sum(window.rows for window in plan)
         stream = self._lwd_h2d_stream()
-        used_event = self._lwd_win_used_ev[win_idx]
         with torch.npu.stream(stream):
-            if used_event is not None:
-                stream.wait_event(used_event)
+            stream.wait_event(self._lwd_win_used_ev[win_idx])
             embed_offset = 0
             # The device window is segment-major like the wire payload, so
             # each segment is filled at its own running offset.
@@ -996,9 +1003,10 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         source elements, including matching NaNs. A full-buffer absolute-sum
         guard also catches a dropped copy that leaves dst all-zero while src
         is non-zero, even when their head samples are both zero.
-        ``strict=False`` is for the expert-ID tail: retry once but never fail
-        because zero expert-ID bytes are legitimate. Verification runs for
-        the first window on each H2D stream.
+        ``strict=False`` is for the expert-ID tail: zero expert-ID bytes are
+        legitimate. A persistent mismatch after one retry is logged rather
+        than raised, so bad H2D data does not take down the service.
+        Verification runs for the first window on each H2D stream.
 
         The compute stream waits on ready_event before this readback. Only a
         mismatching slice pays for a blocking retry on the compute stream; no
@@ -1028,16 +1036,28 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
 
         if samples_match():
             return
-        lwd_logger.warning(
-            "[LWD][cloud-runner] H2D first-copy mismatch req=%s after ready_event; retrying",
-            rid,
+        details = {
+            "rid": rid,
+            "strict": strict,
+            "dst_shape": tuple(dst.shape),
+            "src_shape": tuple(src.shape),
+            "dst_sample": dst_sample.cpu().tolist(),
+            "src_sample": src_sample.cpu().tolist(),
+            "dst_abs_sum": float(dst.abs().sum()),
+            "src_abs_sum": float(src.abs().sum()),
+        }
+        lwd_logger.error(
+            "[LWD][cloud-runner] H2D first-copy mismatch after ready_event; retrying: %s",
+            details,
         )
         dst.copy_(src, non_blocking=False)
         torch.npu.current_stream().synchronize()
-        if strict and not samples_match():
-            raise RuntimeError(
-                f"[LWD][cloud-runner] H2D copy mismatch twice req={rid} "
-                "(source and destination samples differ after retry)"
+        details["retried_dst_sample"] = dst_sample.cpu().tolist()
+        details["retried_dst_abs_sum"] = float(dst.abs().sum())
+        if not samples_match():
+            lwd_logger.error(
+                "[LWD][cloud-runner] H2D copy mismatch twice; continuing with the retried destination: %s",
+                details,
             )
 
     def _lwd_h2d_stream(self) -> torch.npu.Stream:
@@ -1054,9 +1074,11 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         buffers = getattr(self, "_lwd_win_dev", None)
         depth = max(_LWD_WINDOW_MIN_DEPTH, min_depth)
         if buffers is not None and buffers[0].numel() >= numel:
-            while len(buffers) < depth:
-                buffers.append(torch.empty(buffers[0].numel(), dtype=torch.bfloat16, device=self.device))
-                self._lwd_win_used_ev.append(None)
+            if len(buffers) < depth:
+                extra = [torch.empty_like(buffers[0]) for _ in range(depth - len(buffers))]
+                allocated = torch.npu.current_stream(self.device).record_event()
+                buffers.extend(extra)
+                self._lwd_win_used_ev.extend([allocated] * len(extra))
         else:
             for event in getattr(self, "_lwd_win_used_ev", ()):
                 if event is not None:
@@ -1065,9 +1087,12 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             budget = self.vllm_config.scheduler_config.max_num_batched_tokens
             capacity = max(numel, per_row * budget)
             buffers = [torch.empty(capacity, dtype=torch.bfloat16, device=self.device) for _ in range(depth)]
+            # All new windows share an allocation stream. Order the first H2D
+            # write after its earlier work on any recycled allocator blocks.
+            allocated = torch.npu.current_stream(self.device).record_event()
             self._lwd_win_dev = buffers
+            self._lwd_win_used_ev = [allocated] * depth
             self._lwd_win_flip = 0
-            self._lwd_win_used_ev = [None] * depth
         win_idx = self._lwd_win_flip % len(buffers)
         self._lwd_win_flip = (win_idx + 1) % len(buffers)
         return buffers[win_idx][:numel], win_idx
@@ -1295,12 +1320,44 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         # never read here
         valid = ~discard_mask_np[: len(batch_req_ids)]
         groups = sorted({self._lwd_request_connection(req_id) for req_id in batch_req_ids})
-        payloads: list[LwdDownPayload] = []
-        for connection in groups:
-            group_valid = valid & np.asarray(
+        group_valids = {
+            connection: valid
+            & np.asarray(
                 [self._lwd_request_connection(req_id) == connection for req_id in batch_req_ids],
                 dtype=np.bool_,
             )
+            for connection in groups
+        }
+        spec_indices: dict[ConnectionId, LwdSpecDownIndices] = {}
+        if spec_decode_metadata is not None:
+            host_indices: list[LwdSpecDownIndices] = []
+            for connection in groups:
+                indices = self._lwd_prepare_spec_down_indices(
+                    sample_hidden_states,
+                    spec_decode_metadata,
+                    group_valids[connection],
+                    batch_req_ids,
+                )
+                if indices is not None:
+                    spec_indices[connection] = indices
+                    host_indices.append(indices)
+            if host_indices:
+                merged = (
+                    cast(np.ndarray, host_indices[0].data)
+                    if len(host_indices) == 1
+                    else np.concatenate([cast(np.ndarray, indices.data) for indices in host_indices])
+                )
+                device_data = self._lwd_h2d_stage_i64(merged)
+                offset = 0
+                for connection, indices in list(spec_indices.items()):
+                    size = cast(np.ndarray, indices.data).size
+                    spec_indices[connection] = indices._replace(data=device_data[offset : offset + size])
+                    offset += size
+                assert offset == device_data.numel()
+        payloads: list[LwdDownPayload] = []
+        ready_event = torch.npu.Event()
+        for connection in groups:
+            group_valid = group_valids[connection]
             if spec_decode_metadata is None:
                 packed = self._lwd_pack_plain_down_rows(
                     sample_hidden_states,
@@ -1310,13 +1367,14 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                     batch_req_ids,
                 )
             else:
+                indices = spec_indices.get(connection)
+                if indices is None:
+                    continue
                 packed = self._lwd_pack_spec_down_rows(
                     sample_hidden_states,
                     logits,
                     sampled,
-                    spec_decode_metadata,
-                    group_valid,
-                    batch_req_ids,
+                    indices=indices,
                 )
             if packed is None:
                 continue
@@ -1328,8 +1386,6 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                 counts_dev = torch.ones(n_req, dtype=torch.int32, device=logits.device)
                 meta_dev = torch.cat(ranks_list + [counts_dev, counts_dev])
             selection_done = time.monotonic()
-            ready_event = torch.npu.Event()
-            ready_event.record()
             lwd_logger.info(
                 "[Lwd][perf] collect connection=%s rows=%d rank=%.2f total=%.2fms",
                 connection,
@@ -1347,6 +1403,10 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                     [r for i, r in enumerate(batch_req_ids) if group_valid[i]],
                 )
             )
+        # One shared event for every connection: record it only after all metas
+        # are assembled, before the payloads leave collect.
+        if payloads:
+            ready_event.record()
         return payloads
 
     def _lwd_pack_plain_down_rows(
@@ -1379,43 +1439,15 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             seg_lens_host=None,
         )
 
-    def _lwd_pack_spec_down_rows(
+    def _lwd_prepare_spec_down_indices(
         self,
         sample_hidden_states: torch.Tensor,
-        logits: torch.Tensor,
-        sampled: torch.Tensor,
         spec_decode_metadata: SpecDecodeMetadata,
         valid: np.ndarray,
         batch_req_ids: list[str],
-    ) -> LwdDownSelection | None:
-        """All-zero synchronous spec row selection and rank computation
-        (vectorized; correspondence: equivalent to the is_spec branch of
-        the original _lwd_collect_down_payload).
-
-        Segment lengths derive from the host-side
-        scheduled_spec_decode_tokens (1+draft_len); rows are packed as
-        whole segments (rejected rows included; the edge takes the valid
-        prefix by num_accepted). Lengths come from
-        spec_decode_metadata.num_draft_tokens (host list, the real
-        runtime layout, matching the sample_hidden_states segment
-        structure), NOT from
-        scheduler_output.scheduled_spec_decode_tokens (scheduler input
-        that may disagree with what actually ran). counts derive from
-        the same sampled tensor on-device (same source as ranks/rows,
-        naturally batch-position aligned); seg_lens/counts only include
-        valid requests so [ranks|counts|seg_lens] stay length-aligned.
-        One host pass builds the indices, replacing the per-request
-        device loop (the original issued ~6 small kernels per request
-        and the rank segment grew past 20ms with concurrency; after
-        vectorization the launch count is independent of N). Index
-        semantics are bitwise-equivalent to the original loop:
-        vidx/vlen = valid request batch position / actual row count
-        (capped by total segment length, = the original rows_i);
-        req_idx/pos_idx = per-row request position / in-segment offset
-        (the original sampled[i, :rows_i]); row_sel = global row number
-        of each valid row."""
+    ) -> LwdSpecDownIndices | None:
+        """Build one connection's spec DOWN indices on the host."""
         seg_lens = [d + 1 for d in spec_decode_metadata.num_draft_tokens]
-        counts_all = (sampled != -1).sum(dim=1)
         seg_lens_np = np.asarray(seg_lens, dtype=np.int32)
         seg_starts = np.cumsum(seg_lens_np) - seg_lens_np
         total_rows = sample_hidden_states.shape[0]
@@ -1429,11 +1461,24 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         req_idx_np = np.repeat(vidx_np, vlen_np)
         pos_idx_np = np.arange(n_rows, dtype=np.int64) - np.repeat(np.cumsum(vlen_np) - vlen_np, vlen_np)
         row_sel_np = np.repeat(starts_v, vlen_np) + pos_idx_np
-        # All indices go through one pinned async H2D (a pageable
-        # synchronous H2D would stall the main stream waiting for the
-        # device to drain — the same lesson as seg_lens)
-        buf = self._lwd_h2d_stage_i64(np.concatenate([req_idx_np, pos_idx_np, row_sel_np, vidx_np, vlen_np]))
-        n_valid = vidx_np.size
+        data = np.concatenate([req_idx_np, pos_idx_np, row_sel_np, vidx_np, vlen_np])
+        return LwdSpecDownIndices(data, n_rows, vidx_np.size, vlen_np)
+
+    def _lwd_pack_spec_down_rows(
+        self,
+        sample_hidden_states: torch.Tensor,
+        logits: torch.Tensor,
+        sampled: torch.Tensor,
+        *,
+        indices: LwdSpecDownIndices,
+    ) -> LwdDownSelection:
+        """Select and rank one connection's rows using staged spec indices."""
+        buf = cast(torch.Tensor, indices.data)
+        n_rows = indices.n_rows
+        n_valid = indices.n_valid
+        vlen_np = indices.vlen
+        total_rows = sample_hidden_states.shape[0]
+        counts_all = (sampled != -1).sum(dim=1)
         req_d, pos_d = buf[:n_rows], buf[n_rows : 2 * n_rows]
         sel_d = buf[2 * n_rows : 3 * n_rows]
         vidx_d = buf[3 * n_rows : 3 * n_rows + n_valid]
