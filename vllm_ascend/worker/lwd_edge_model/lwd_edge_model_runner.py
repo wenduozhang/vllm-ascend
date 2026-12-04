@@ -70,6 +70,9 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         self.tid2eid_tables: list[torch.Tensor] = []
         self._lwd_up_send_inflight: dict[ConnectionId, deque[tuple[int, LwdTransferFuture]]] = {}
         self._lwd_up_send_watermarks: dict[ConnectionId, int] = {}
+        # Experimental DOWN prefetch (D): a recv submitted one step ahead by
+        # the scheduler's lookahead, keyed by (connection, down_seqno).
+        self._lwd_down_prefetch: dict[tuple[ConnectionId, int], LwdTransferFuture] = {}
         # Read the original checkpoint config directly: the cloud holds the
         # Engram tables, while the edge only needs their hash layout.
         self.engram_hasher = LwdEngramHasher.from_model_config(self.model_config)
@@ -360,17 +363,36 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
 
         _t0 = time.monotonic()
         try:
-            recv_future = self.worker.comm_service.submit_recv(
-                LwdTransferRequest(
-                    channel=LwdChannelType.DOWN,
-                    op="recv",
-                    num_elements=batch_meta.recv_num_elements,  # int = rows_total * hidden_size
-                    dp_idx=connection.dp_idx,
-                    edge_id=connection.edge_id,
-                    cloud_id=connection.cloud_id,
-                    seqno=seqno,
+            # Experimental DOWN prefetch (D): reuse the recv submitted by the
+            # previous step, then pre-post the NEXT step's recv so its H2D
+            # overlaps with this step's lm_head compute.
+            recv_future = self._lwd_down_prefetch.pop((connection, seqno), None)
+            if batch_meta.prefetch_seqno >= 0 and batch_meta.prefetch_num_elements > 0:
+                self._lwd_down_prefetch[(connection, batch_meta.prefetch_seqno)] = (
+                    self.worker.comm_service.submit_recv(
+                        LwdTransferRequest(
+                            channel=LwdChannelType.DOWN,
+                            op="recv",
+                            num_elements=batch_meta.prefetch_num_elements,
+                            dp_idx=connection.dp_idx,
+                            edge_id=connection.edge_id,
+                            cloud_id=connection.cloud_id,
+                            seqno=batch_meta.prefetch_seqno,
+                        )
+                    )
                 )
-            )
+            if recv_future is None:
+                recv_future = self.worker.comm_service.submit_recv(
+                    LwdTransferRequest(
+                        channel=LwdChannelType.DOWN,
+                        op="recv",
+                        num_elements=batch_meta.recv_num_elements,  # int = rows_total * hidden_size
+                        dp_idx=connection.dp_idx,
+                        edge_id=connection.edge_id,
+                        cloud_id=connection.cloud_id,
+                        seqno=seqno,
+                    )
+                )
             _t_post = time.monotonic()
             # wait_on_current_stream: device-ordered wait; the host never blocks
             recv_future.wait_on_current_stream()
