@@ -24,7 +24,7 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.lwd_logger import lwd_logger
-from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxFrameDropped
+from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxFrameDropped, LwdUcxLinkReplaced
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 # ops must initialize before the model_runner chain, otherwise device_op
@@ -362,21 +362,36 @@ class LwdCloudWorker(LwdWorkerBase):
 
     def _lwd_fail_early_recv_connection(self, connection: ConnectionId, seqno: int, exc: Exception) -> None:
         """Clean one failed peer and report it through the engine error ABI."""
-        if isinstance(exc, LwdUcxFrameDropped):
-            # A recv whose frame was dropped by the early-store overflow is a
-            # recoverable per-request drop, not a peer failure: drop the recv
-            # and keep the connection alive (no abort, no error report).
+        if isinstance(exc, (LwdUcxFrameDropped, LwdUcxLinkReplaced)):
+            # Recoverable drops: a frame dropped by the early-store overflow,
+            # or every in-flight recv dropped by a link replacement (reconnect).
+            # Neither is a fatal peer failure: drop the affected recv(s) and
+            # keep the connection alive (no abort, no error report).
             lwd_logger.warning(
-                "[Lwd][pre-recv] dropped frame recv connection=%s seqno=%d: %r",
+                "[Lwd][pre-recv] recoverable recv drop connection=%s seqno=%d: %r",
                 connection,
                 seqno,
                 exc,
             )
             with self._early_recv_lock:
-                future = self._early_recv_futures.pop(
-                    (connection, LwdChannelType.UP, seqno), None
-                )
-            if future is not None:
+                if isinstance(exc, LwdUcxLinkReplaced):
+                    # The whole link was replaced: every in-flight recv on this
+                    # connection died with the old link. Drop them all at once.
+                    futures = [
+                        future
+                        for key, future in self._early_recv_futures.items()
+                        if key[0] == connection
+                    ]
+                    for key in list(self._early_recv_futures):
+                        if key[0] == connection:
+                            self._early_recv_futures.pop(key, None)
+                    self._early_recv_last_delivered.pop(connection, None)
+                else:
+                    future = self._early_recv_futures.pop(
+                        (connection, LwdChannelType.UP, seqno), None
+                    )
+                    futures = [future] if future is not None else []
+            for future in futures:
                 try:
                     future.release_device_tensor()
                 except Exception:
