@@ -12,9 +12,10 @@ unchanged, this only restores the native worker↔runner division.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.logger import logger
@@ -70,6 +71,12 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         self.tid2eid_tables: list[torch.Tensor] = []
         self._lwd_up_send_inflight: dict[ConnectionId, deque[tuple[int, LwdTransferFuture]]] = {}
         self._lwd_up_send_watermarks: dict[ConnectionId, int] = {}
+        # DOWN prefetch (notify path): recv futures pre-posted by the prefetch
+        # thread from c2e-arrival hints, keyed by (connection, down_seqno).
+        self._lwd_down_prefetch: dict[tuple[ConnectionId, int], LwdTransferFuture] = {}
+        self._lwd_down_hint_mqs: dict[ConnectionId, Any] = {}
+        self._lwd_down_prefetch_stop = threading.Event()
+        self._lwd_down_prefetch_thread: threading.Thread | None = None
         # Read the original checkpoint config directly: the cloud holds the
         # Engram tables, while the edge only needs their hash layout.
         self.engram_hasher = LwdEngramHasher.from_model_config(self.model_config)
@@ -93,6 +100,79 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         self._lwd_load_tid2eid_tables()
         self.up_payload_layout = self._lwd_build_up_payload_layout()
         lwd_logger.info("[lwd-edge] UP payload layout %s", self.up_payload_layout)
+        self._lwd_start_down_prefetch_thread()
+
+    def _lwd_start_down_prefetch_thread(self) -> None:
+        """Attach the DOWN hint MQs (created by the engine) and start the
+        prefetch thread that pre-posts DOWN receives as c2e notifies arrive."""
+        from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import (
+            attach_down_hint_mq,
+        )
+
+        for connection in self.vllm_config.lwd_config.connections:
+            connection_id = connection.connection_id
+            if connection_id.dp_idx != self.vllm_config.parallel_config.data_parallel_index:
+                continue
+            self._lwd_down_hint_mqs[connection_id] = attach_down_hint_mq(connection_id)
+        self._lwd_down_prefetch_thread = threading.Thread(
+            target=self._lwd_down_prefetch_loop,
+            name="lwd-down-prefetch",
+            daemon=True,
+        )
+        self._lwd_down_prefetch_thread.start()
+
+    def _lwd_down_prefetch_loop(self) -> None:
+        """Dequeue DOWN hints and pre-post the recv; store the future so the
+        unembed step only waits, never submits on the critical path."""
+        from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import (
+            lwd_down_hint_key,
+        )
+
+        while not self._lwd_down_prefetch_stop.is_set():
+            for connection, mq in self._lwd_down_hint_mqs.items():
+                if mq is None:
+                    continue
+                try:
+                    hint = mq.dequeue(timeout=0.001)
+                except TimeoutError:
+                    continue
+                except Exception:
+                    lwd_logger.exception(
+                        "[LWD] DOWN prefetch dequeue failed connection=%s",
+                        connection,
+                    )
+                    continue
+                key = lwd_down_hint_key(hint)
+                if key is None:
+                    continue
+                conn, seqno, numel = key
+                try:
+                    future = self.worker.comm_service.submit_recv(
+                        LwdTransferRequest(
+                            channel=LwdChannelType.DOWN,
+                            op="recv",
+                            num_elements=numel,
+                            dp_idx=conn.dp_idx,
+                            edge_id=conn.edge_id,
+                            cloud_id=conn.cloud_id,
+                            seqno=seqno,
+                        )
+                    )
+                except Exception:
+                    lwd_logger.exception(
+                        "[LWD] DOWN prefetch submit failed connection=%s seqno=%d",
+                        conn,
+                        seqno,
+                    )
+                    continue
+                self._lwd_down_prefetch[(conn, seqno)] = future
+                lwd_logger.info(
+                    "[Lwd][pre-recv] DOWN SUBMIT connection=%s seqno=%d numel=%d",
+                    conn,
+                    seqno,
+                    numel,
+                )
+            time.sleep(0.0002)
 
     def _lwd_build_up_payload_layout(self) -> LwdUpPayloadLayout:
         """The UP segments this edge sends; the cloud derives the same from its config."""
@@ -360,17 +440,32 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
 
         _t0 = time.monotonic()
         try:
-            recv_future = self.worker.comm_service.submit_recv(
-                LwdTransferRequest(
-                    channel=LwdChannelType.DOWN,
-                    op="recv",
-                    num_elements=batch_meta.recv_num_elements,  # int = rows_total * hidden_size
-                    dp_idx=connection.dp_idx,
-                    edge_id=connection.edge_id,
-                    cloud_id=connection.cloud_id,
-                    seqno=seqno,
+            # DOWN prefetch (notify path): reuse the recv pre-posted by the
+            # prefetch thread; fall back to a fresh submit if it is missing.
+            recv_future = self._lwd_down_prefetch.pop((connection, seqno), None)
+            if recv_future is None:
+                lwd_logger.info(
+                    "[Lwd][pre-recv] DOWN MISS connection=%s seqno=%d",
+                    connection,
+                    seqno,
                 )
-            )
+                recv_future = self.worker.comm_service.submit_recv(
+                    LwdTransferRequest(
+                        channel=LwdChannelType.DOWN,
+                        op="recv",
+                        num_elements=batch_meta.recv_num_elements,  # int = rows_total * hidden_size
+                        dp_idx=connection.dp_idx,
+                        edge_id=connection.edge_id,
+                        cloud_id=connection.cloud_id,
+                        seqno=seqno,
+                    )
+                )
+            else:
+                lwd_logger.info(
+                    "[Lwd][pre-recv] DOWN HIT connection=%s seqno=%d",
+                    connection,
+                    seqno,
+                )
             _t_post = time.monotonic()
             # wait_on_current_stream: device-ordered wait; the host never blocks
             recv_future.wait_on_current_stream()

@@ -36,6 +36,7 @@ def _strict_binary_env(name: str, default: str = "0") -> bool:
 
 
 LWD_RECV_HINT_MQ_ENV = "VLLM_ASCEND_LWD_RECV_HINT_HANDLE"
+LWD_DOWN_HINT_MQ_ENV = "VLLM_ASCEND_LWD_DOWN_HINT_HANDLE"
 
 
 def lwd_recv_hint_mq_env(connection: Any) -> str:
@@ -47,6 +48,11 @@ def lwd_recv_hint_mq_env(connection: Any) -> str:
     handle discovery never special-cases a default connection.
     """
     return f"{LWD_RECV_HINT_MQ_ENV}_E{connection.edge_id}C{connection.cloud_id}D{connection.dp_idx}"
+
+
+def lwd_down_hint_mq_env(connection: Any) -> str:
+    """Return the fixed per-connection DOWN-hint-handle environment key."""
+    return f"{LWD_DOWN_HINT_MQ_ENV}_E{connection.edge_id}C{connection.cloud_id}D{connection.dp_idx}"
 
 
 env_variables: dict[str, Callable[[], Any]] = {

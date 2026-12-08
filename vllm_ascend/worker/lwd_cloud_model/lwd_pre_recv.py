@@ -259,3 +259,77 @@ def record_irecv_completions(
                 _watermarks[key] = seqno
                 advanced.append(item)
     return advanced
+
+
+# ---------------------------------------------------------------------- #
+# DOWN prefetch (edge engine -> edge worker)                             #
+# ---------------------------------------------------------------------- #
+def lwd_make_down_hint(
+    connection_id: ConnectionId,
+    seqno: int,
+    num_elements: int,
+) -> dict[str, Any]:
+    """Build one DOWN prefetch hint: the exact recv size, nothing else."""
+    return {
+        "connection_id": connection_id,
+        "channel": LwdChannelType.DOWN,
+        "seqno": int(seqno),
+        "num_elements": int(num_elements),
+    }
+
+
+def lwd_down_hint_key(hint: dict[str, Any]) -> tuple[ConnectionId, int, int] | None:
+    """Validate a DOWN hint; return (connection, seqno, num_elements)."""
+    if not isinstance(hint, dict) or hint.get("channel") is not LwdChannelType.DOWN:
+        return None
+    connection = hint.get("connection_id")
+    if not isinstance(connection, ConnectionId):
+        return None
+    try:
+        seqno = int(hint["seqno"])
+        num_elements = int(hint["num_elements"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if seqno < 0 or num_elements <= 0:
+        return None
+    return (connection, seqno, num_elements)
+
+
+def create_down_hint_mq(connection_id: ConnectionId) -> MessageQueue:
+    """Engine side: create the DOWN hint MQ (writer) and export the handle."""
+    mq = _new_sideband_mq()
+    os.environ[envs.lwd_down_hint_mq_env(connection_id)] = _encode_handle(
+        mq.export_handle()
+    )
+    return mq
+
+
+def attach_down_hint_mq(connection_id: ConnectionId) -> MessageQueue | None:
+    """Worker side: rebuild the DOWN hint MQ reader from the environment."""
+    raw = os.environ.get(envs.lwd_down_hint_mq_env(connection_id))
+    if raw is None:
+        return None
+    from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
+
+    return MessageQueue.create_from_handle(_decode_handle(raw), 0)
+
+
+_down_hint_senders: dict[ConnectionId, Callable[[dict[str, Any]], None]] = {}
+
+
+def register_down_hint_sender(
+    sender: Callable[[dict[str, Any]], None],
+    connection_id: ConnectionId,
+) -> None:
+    """Install the DOWN hint transport for one engine connection."""
+    _down_hint_senders[connection_id] = sender
+
+
+def post_down_hint(hint: dict[str, Any]) -> None:
+    """Send one DOWN prefetch hint to its connection's prefetch thread."""
+    key = lwd_down_hint_key(hint)
+    if key is None:
+        return
+    sender = _down_hint_senders.get(key[0])
+    if sender is not None:
+        sender(hint)
