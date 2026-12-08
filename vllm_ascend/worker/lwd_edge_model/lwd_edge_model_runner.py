@@ -17,6 +17,7 @@ from collections import deque
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.logger import logger
 from vllm.lwd_logger import lwd_logger
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.v1.core.sched.output import LwdEmbedBatch, LwdUnembedBatch
@@ -164,7 +165,19 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         for connection, pending in self._lwd_up_send_inflight.items():
             while pending and pending[0][1].done():
                 seqno, future = pending[0]
-                future.result()
+                try:
+                    future.result()
+                except Exception as exc:  # noqa: BLE001
+                    # A failed UP send still advances the watermark: the seqno
+                    # stream is already past it, and leaving it pending would
+                    # HOLD the prefill gate forever. Fail-forward, log it.
+                    logger.error(
+                        "[LWD] edge UP send seqno=%d connection=%s failed: %r; "
+                        "advancing the watermark anyway",
+                        seqno,
+                        connection,
+                        exc,
+                    )
                 pending.popleft()
                 self._lwd_up_send_watermarks[connection] = seqno
 
@@ -346,21 +359,43 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
             return self._lwd_watermarked_output()
 
         _t0 = time.monotonic()
-        recv_future = self.worker.comm_service.submit_recv(
-            LwdTransferRequest(
-                channel=LwdChannelType.DOWN,
-                op="recv",
-                num_elements=batch_meta.recv_num_elements,  # int = rows_total * hidden_size
-                dp_idx=connection.dp_idx,
-                edge_id=connection.edge_id,
-                cloud_id=connection.cloud_id,
-                seqno=seqno,
+        try:
+            recv_future = self.worker.comm_service.submit_recv(
+                LwdTransferRequest(
+                    channel=LwdChannelType.DOWN,
+                    op="recv",
+                    num_elements=batch_meta.recv_num_elements,  # int = rows_total * hidden_size
+                    dp_idx=connection.dp_idx,
+                    edge_id=connection.edge_id,
+                    cloud_id=connection.cloud_id,
+                    seqno=seqno,
+                )
             )
-        )
-        _t_post = time.monotonic()
-        # wait_on_current_stream: device-ordered wait; the host never blocks
-        recv_future.wait_on_current_stream()
-        result = recv_future.result()
+            _t_post = time.monotonic()
+            # wait_on_current_stream: device-ordered wait; the host never blocks
+            recv_future.wait_on_current_stream()
+            result = recv_future.result()
+        except RuntimeError as exc:  # noqa: BLE001
+            # DOWN transport failure (early-store overflow / recv deadline /
+            # broken link): fail THIS batch's requests in place instead of
+            # letting the exception propagate through the worker and kill the
+            # engine. Empty token rows make the scheduler mark every
+            # accepted>0 row as ERROR (see _lwd_row_disposition).
+            logger.error(
+                "[LWD] edge unembed DOWN recv failed seqno=%d dp_idx=%d "
+                "reqs=%d err=%r -- failing this batch in place",
+                seqno,
+                connection.dp_idx,
+                len(batch_meta.req_ids),
+                exc,
+            )
+            output = self._lwd_watermarked_output()
+            output.req_ids = list(batch_meta.req_ids)
+            output.req_id_to_index = {
+                req_id: index for index, req_id in enumerate(batch_meta.req_ids)
+            }
+            output.sampled_token_ids = [[] for _ in batch_meta.req_ids]
+            return output
         # The receive tensor was allocated on the channel stream but is
         # consumed by lm_head on the compute stream. Keep its allocation
         # alive until that stream's work completes, including after the
@@ -408,7 +443,7 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         # total = the whole edge tail
         lwd_logger.debug(
             "[Lwd][perf] unembed seqno=%s post_recv=%.2f wait_tensor=%.2f "
-            "lm_head=%.2f select=%.2f total=%.2fms reqs=%d",
+            "lm_head=%.2f select=%.2f total=%.2fms reqs=%d rows=%d",
             seqno,
             (_t_post - _t0) * 1000,
             (_t_tensor - _t_post) * 1000,
@@ -416,6 +451,7 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
             (_t_sel - _t_lm) * 1000,
             (_t_sel - _t0) * 1000,
             len(batch_meta.req_ids),
+            hidden_states.shape[0],
         )
         output = self._lwd_watermarked_output()
         output.req_ids = batch_meta.req_ids

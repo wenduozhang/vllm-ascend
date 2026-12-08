@@ -24,6 +24,7 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.lwd_logger import lwd_logger
+from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxFrameDropped
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 # ops must initialize before the model_runner chain, otherwise device_op
@@ -361,6 +362,29 @@ class LwdCloudWorker(LwdWorkerBase):
 
     def _lwd_fail_early_recv_connection(self, connection: ConnectionId, seqno: int, exc: Exception) -> None:
         """Clean one failed peer and report it through the engine error ABI."""
+        if isinstance(exc, LwdUcxFrameDropped):
+            # A recv whose frame was dropped by the early-store overflow is a
+            # recoverable per-request drop, not a peer failure: drop the recv
+            # and keep the connection alive (no abort, no error report).
+            lwd_logger.warning(
+                "[Lwd][pre-recv] dropped frame recv connection=%s seqno=%d: %r",
+                connection,
+                seqno,
+                exc,
+            )
+            with self._early_recv_lock:
+                future = self._early_recv_futures.pop(
+                    (connection, LwdChannelType.UP, seqno), None
+                )
+            if future is not None:
+                try:
+                    future.release_device_tensor()
+                except Exception:
+                    lwd_logger.exception(
+                        "[Lwd][pre-recv] failed to release receive tensor connection=%s",
+                        connection,
+                    )
+            return
         with self._early_recv_lock:
             if connection in self._early_recv_failed_connections:
                 return
